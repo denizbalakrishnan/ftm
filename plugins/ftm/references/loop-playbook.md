@@ -1,0 +1,86 @@
+# Loop playbook: read feedback.md, pick ONE change
+
+Used by `/ftm:improve` step 2. The engine already proposes a "Suggested next change"; this page
+helps you check it and choose well when the evidence points elsewhere.
+
+## Contents
+- Reading feedback.md
+- Symptom → change table
+- Hyperparameter ranges
+- Hardware fitting
+- When to stop or rethink
+
+## Reading feedback.md
+
+Read the sections in this order and write down one line each:
+
+1. **Outcome**: accepted or rejected, and by which accept rule (checks, win rate / score, speed,
+   veto). A rejection by the speed rule is a hardware/quant problem, not a data problem.
+2. **Acceptance criteria table**: which criteria are unmet and how far from the threshold.
+3. **Failing checks** (clustered): the biggest cluster is usually the cheapest win.
+4. **Lowest rubric axes** with judge evidence: what kind of mistake, not which item.
+5. **User ratings and comments**, and **MCP usage ratings**: the strongest signal. One clear user
+   complaint beats a 0.02 metric difference.
+6. **Per-source quality**: real vs synthetic. A gap > 0.15 means the synthetic data is
+   off-distribution (too clean, too short, wrong style).
+7. **Hardware**: peak VRAM %, tokens/s, chosen quant, OOM retries.
+8. **Suggested next change**: the engine's rule-based proposal and hypothesis.
+
+Then choose exactly one change. If you deviate from the suggestion, say why in one sentence.
+
+## Symptom → change table
+
+| Symptom (in feedback.md) | One change | Hypothesis template |
+|---|---|---|
+| A failing-check cluster dominates (e.g. invalid JSON, schema field missing) | data: 40-80 rows targeting that cluster, outputs perfectly formatted | "Targeted rows for <cluster> raise <check> pass rate." |
+| One rubric axis lowest, judge evidence shows a consistent mistake | data: rows whose inputs provoke that mistake, with correct outputs | "Rows covering <mistake> raise <axis>." |
+| Synthetic quality ≫ real quality (gap > 0.15) | data: regenerate synthetic rows closer to real inputs (length, noise, style), or add real rows | "Real-like synthetic data closes the real/synthetic gap." |
+| Corrections from real usage (MCP `rate_output`) available and the model repeats corrected mistakes (spot-check corrections on golden items are never trained on) | data: build again (feedback rows are folded in) plus 20-40 similar rows | "User corrections teach <behaviour>." |
+| Training loss still falling at the end, metrics improved last round | hyperparameter: `epochs` +1 | "One more epoch improves quality without overfitting." |
+| Loss very low, golden quality fell or outputs parrot training phrasing | hyperparameter: `epochs` -1 (or `learning_rate` × 0.5) | "Less training reduces overfitting." |
+| Loss noisy or spiking, NaN, or quality unstable between rounds | hyperparameter: `learning_rate` × 0.5 | "A lower learning rate stabilises training." |
+| Many rows, varied task, quality plateaued with data changes | hyperparameter: `lora_r` ×2 (and `lora_alpha` ×2) | "More adapter capacity fits the task better." |
+| Peak VRAM < 70%, no OOM | hardware: `batch_size` ×2 with `grad_accum` ÷2 (same effective batch, faster) | "Larger batches use the GPU fully; same quality, faster rounds." |
+| OOM retries or peak VRAM > 92% | hardware: `batch_size` ÷2 (with `grad_accum` ×2); at batch 1, `lora_r` ÷2 (a smaller `seq_len` would cut training rows) | "Smaller memory footprint avoids OOM retries." |
+| Long inputs truncated (outputs miss content from the end of long inputs) | hardware: `seq_len` up if VRAM allows, else data: shorter inputs | "A longer window covers whole inputs." |
+| Rejected only by the speed rule | none of the above; the export already tries smaller quants. Tell the user; consider a lower `targets.min_tokens_per_sec` only in a new project | - |
+
+Keep the effective batch (`batch_size × grad_accum`) constant when changing hardware settings so
+the change stays a hardware change, not a hyperparameter change.
+
+## Hyperparameter ranges
+
+Defaults (`defaults.py`): `learning_rate` 2e-4, `epochs` 2, LoRA `r`/`alpha` from the VRAM tier
+(16/32 on 3-9 GB). Sensible ranges for a 1.7B model with QLoRA:
+- `learning_rate`: 5e-5 … 3e-4. Halve rather than double.
+- `epochs`: 1 … 5. More than 4 with < 300 rows usually overfits.
+- `lora_r`: 8 … 64 (alpha = 2 × r). Above 32 rarely helps tasks this size.
+- `warmup_ratio`, `lora_dropout`, `optim`: leave at defaults unless a run diverges.
+
+Pass exactly one override: `ftm plan --hypothesis "..." --change epochs=3`. The engine validates
+the key and range.
+
+## Hardware fitting
+
+The engine picks `seq_len`, `batch_size`, `grad_accum` and `lora_r` from usable VRAM, and adjusts
+them from the last run's telemetry: below 70% peak VRAM it may step the batch up; above 92% or
+after an OOM retry it halves the batch. At batch 1 above 92% it keeps the config and its
+`reasons` suggest `--change lora_r=<r/2>` or closing programs that use VRAM. On an OOM inside a
+run it halves the batch (or, at batch 1, `seq_len`, min 512) and retries up to twice. `seq_len`
+never exceeds the longest training row (rounded up to 256). Only override these when
+feedback.md shows a problem the automatic fitting did not fix.
+
+## When to stop or rethink
+
+- **Plateau**: 3 rejections in a row pause the loop. Do not keep tweaking hyperparameters. Ask the
+  user for more real examples or corrections, or revisit whether the task suits a 1.7B model.
+- **Repeated failure**: the same job failed 3 times in a row in one round (`paused`, reason
+  `repeated failure: <code>`). Ask the user; if the round's own plan is the cause (e.g. an
+  override that runs out of memory), `ftm resume` and then re-plan the same round with
+  `ftm plan --hypothesis "..." --change k=v` (allowed in `round_planned` / `data_built`; it
+  replaces plan.json and keeps the round's data, then `ftm data build`).
+- **All acceptance criteria met**: say so; more rounds are optional polish.
+- **Metrics good, user unhappy**: the spec does not capture what the user wants. Collect their
+  comments; a new project with a sharper spec is the honest fix.
+- **Golden too easy** (baseline already passes everything): the exam cannot show progress; this
+  also calls for a new project with a harder golden set.

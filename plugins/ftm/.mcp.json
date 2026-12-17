@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "ftm": {
+      "command": "uv",
+      "args": ["run", "--frozen", "--quiet", "--project", "${CLAUDE_PLUGIN_ROOT}/engine", "ftm", "mcp"],
+      "env": {
+        "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_DATA}/venv",
+        "FTM_HOME": "${user_config.home}",
+        "OLLAMA_HOST": "${user_config.ollama_url}",
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# virtual environments
+.venv/
+venv/
+*-venv/
+train-venv/
+
+# model artifacts (never commit weights)
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+adapter/
+export_tmp/
+
+# ftm homes and caches (if created inside the checkout root)
+ftm-home/
+.ftm/
+/hf/
+/tools/
+/jobs/
+/projects/
+/registry.json
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# local Claude Code settings
+.claude/settings.local.json

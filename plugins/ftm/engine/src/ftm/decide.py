@@ -1,0 +1,721 @@
+"""Close a round: metrics, accept/reject, champion promotion, pruning, ledger, feedback.md (§11, §12).
+
+`decide(paths, pp, project, spec, round, ollama_client=None)` mutates `project` (champion,
+rejection counter, state `decided` or `paused`) and saves it. Order is chosen so a crash or an
+Ollama error can be retried safely: metrics.json first, then Ollama (promotion errors abort
+before any state is touched), then registry, project fields, decision.json, feedback.md, the
+ledger entry, and finally project.json.
+
+The Ollama client is injected (tests use a fake). It needs `copy(source, destination)` and
+`delete(model)`; `delete` may return False or raise a not-found error for a missing model, both
+are tolerated. By default `ftm.ollama.OllamaClient` is used when it offers those two methods,
+else a tiny httpx fallback (`/api/copy`, `/api/delete`).
+
+Pruning: on accept, the Ollama models (and any *.gguf / merged/ leftovers in the round dirs) of
+every earlier round except the previous champion are removed; on reject, the rejected
+candidate's model is removed right away (it can never become champion; keeping it only costs
+1-2 GB of disk per round).
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Protocol
+
+from . import defaults
+from .judging import read_key_items, render_input, unblinded_judgments
+from .paths import Paths, ProjectPaths, round_name
+from .project import Project, ledger_append, registry_update
+from .scoring import (
+    accept_rule,
+    compute_metrics,
+    item_scores,
+    key_metrics,
+    load_round_inputs,
+    min_tokens_per_sec,
+    read_metrics,
+    rubric_axes,
+    spec_get,
+)
+from .util import FtmError, atomic_write_text, now_iso, parse_iso, read_json, read_jsonl, write_json
+
+
+class OllamaOps(Protocol):
+    def copy(self, source: str, destination: str) -> Any: ...
+
+    def delete(self, model: str) -> Any: ...
+
+
+class _HttpOllama:
+    """Fallback client: just the two calls decide needs."""
+
+    def __init__(self, url: str = defaults.OLLAMA_URL, timeout: float = 60.0):
+        self.url, self.timeout = url.rstrip("/"), timeout
+
+    def _request(self, method: str, path: str, body: dict[str, Any]) -> Any:
+        import httpx
+        try:
+            return httpx.request(method, self.url + path, json=body, timeout=self.timeout)
+        except httpx.HTTPError as e:
+            raise FtmError("OLLAMA_DOWN", f"Cannot reach Ollama at {self.url} ({e.__class__.__name__}).",
+                           hint="Start Ollama (open the app or run `ollama serve`) and run `ftm decide` again.",
+                           retryable=True) from e
+
+    def copy(self, source: str, destination: str) -> None:
+        r = self._request("POST", "/api/copy", {"source": source, "destination": destination})
+        if r.status_code == 404:
+            raise FtmError("MODEL_MISSING", f"Ollama has no model {source}.",
+                           hint="The round's model was removed after its export: rebuild it with "
+                                "`ftm export --reexport --round N` (keeps the round's results), then `ftm decide`.",
+                           retryable=True)
+        if r.status_code >= 400:
+            raise FtmError("OLLAMA_ERROR", f"ollama copy {source} -> {destination} failed: HTTP {r.status_code}",
+                           hint="Check `ollama list` and the Ollama log, then retry.", retryable=True)
+
+    def delete(self, model: str) -> bool:
+        r = self._request("DELETE", "/api/delete", {"model": model})
+        if r.status_code == 404:
+            return False
+        if r.status_code >= 400:
+            raise FtmError("OLLAMA_ERROR", f"ollama rm {model} failed: HTTP {r.status_code}",
+                           hint="Remove it manually with `ollama rm`.", retryable=True)
+        return True
+
+
+def default_client() -> OllamaOps:
+    try:
+        from .ollama import OllamaClient  # type: ignore[attr-defined]
+        client = OllamaClient()
+    except Exception:  # noqa: BLE001 - module missing or a different API: use the fallback
+        return _HttpOllama()
+    if callable(getattr(client, "copy", None)) and callable(getattr(client, "delete", None)):
+        return client
+    return _HttpOllama()
+
+
+# ---- small pure helpers ---------------------------------------------------------------------
+
+
+def _is_missing(exc: BaseException) -> bool:
+    text = f"{getattr(exc, 'code', '')} {exc}".lower()
+    return any(s in text for s in ("not found", "not_found", "missing", "404", "no model"))
+
+
+def free_gb(path: Path) -> float:
+    p = Path(path)
+    while not p.exists() and p.parent != p:
+        p = p.parent
+    return shutil.disk_usage(p).free / 1024**3
+
+
+def _num(v: Any) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _pct(v: Any) -> str:
+    return "n/a" if v is None else f"{100 * v:.0f}%"
+
+
+def _f(v: Any, nd: int = 3) -> str:
+    if v is None:
+        return "n/a"
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    return f"{v:.{nd}f}" if isinstance(v, float) else str(v)
+
+
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+
+
+def shell_safe(text: str) -> str:
+    """Text safe inside a double-quoted shell argument in bash, zsh and PowerShell: no backticks
+    (command substitution / escape), no `$` (expansion), no embedded double quotes."""
+    return str(text).replace("`", "'").replace('"', "'").replace("$", "")
+
+
+def forbidden_ngrams(texts: list[str], n: int = defaults.NGRAM) -> set[tuple[str, ...]]:
+    """Word n-grams of golden inputs; short inputs (3..n-1 words) contribute themselves whole."""
+    grams: set[tuple[str, ...]] = set()
+    for t in texts:
+        words = [w.lower() for w in _WORD_RE.findall(t or "")]
+        if 3 <= len(words) < n:
+            grams.add(tuple(words))
+        grams.update(tuple(words[i:i + n]) for i in range(len(words) - n + 1))
+    return grams
+
+
+def safe_snippet(text: Any, forbidden: set[tuple[str, ...]], limit: int = defaults.FEEDBACK_SNIPPET_CHARS) -> str:
+    """One-line, truncated text with every run of words copied from a golden input replaced by [...].
+
+    Guarantees feedback.md never carries verbatim golden inputs, even when a model output or a
+    judge's evidence quotes them.
+    """
+    s = "" if text is None else str(text)
+    toks = list(_WORD_RE.finditer(s))
+    words = [m.group(0).lower() for m in toks]
+    marked = [False] * len(toks)
+    sizes = sorted({len(g) for g in forbidden}, reverse=True)
+    for n in sizes:
+        for i in range(len(words) - n + 1):
+            if tuple(words[i:i + n]) in forbidden:
+                for j in range(i, i + n):
+                    marked[j] = True
+    out, pos, i = [], 0, 0
+    while i < len(toks):
+        if not marked[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(toks) and marked[j + 1]:
+            j += 1
+        out.append(s[pos:toks[i].start()])
+        out.append("[...]")
+        pos = toks[j].end()
+        i = j + 1
+    out.append(s[pos:])
+    flat = " ".join("".join(out).split()).replace("|", "/")
+    return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
+
+
+# ---- suggestion -----------------------------------------------------------------------------
+
+
+def _loss_signals(curve: Any) -> dict[str, Any]:
+    pts = [(float(s), float(l)) for s, l in (curve or []) if isinstance(l, (int, float))] if isinstance(curve, list) else []
+    if len(pts) < 4:
+        return {"underfit": False, "unstable": False}
+    losses = [l for _, l in pts]
+    q = max(1, len(losses) // 4)
+    at_75, tail = losses[-q - 1], losses[-1]
+    drop = (at_75 - tail) / at_75 if at_75 > 0 else 0.0
+    best_before_tail = min(losses[:-q]) if losses[:-q] else min(losses)
+    unstable = tail > losses[0] or (best_before_tail > 0 and min(losses[-q:]) > 1.25 * best_before_tail)
+    return {"underfit": drop >= defaults.SUGGEST_UNDERFIT_DROP, "unstable": unstable, "tail_drop": round(drop, 3)}
+
+
+def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any] | None,
+                        telemetry: dict[str, Any] | None, plan_history: list[dict[str, Any]],
+                        data_stats: dict[str, Any]) -> dict[str, Any]:
+    """Exactly ONE primary change for the next round, by deterministic rules (first match wins).
+
+    Inputs: this round's metrics; the champion's metrics before this decision (None for the
+    first model); telemetry.json of this round plus `telemetry["train_config"]` (the resolved
+    TrainConfig dict, may be absent); plan_history = [{"round", "hypothesis", "changes",
+    "accepted"}] oldest first; data_stats = {"pool": {"real", "synthetic", "feedback"}, "pool_total",
+    "usage_corrections"}.
+
+    Rules, in priority order (a hyper-parameter rule is skipped when exactly the same `changes`
+    were already tried in a rejected round):
+      1. add_data          pool_total < MIN_TRAIN_ROWS: add real rows, then matching synthetic.
+      2. hardware_down     training hit MAX_OOM_RETRIES OOMs: halve batch (or seq_len), double accum.
+      3. add_feedback_rows MCP usage corrections exist since the last round: train on them.
+      4. add_real_data     synthetic golden items score > real ones by > SYNTH_REAL_GAP_WARN:
+                           synthetic data is off-distribution; add real / real-like rows.
+      5. first_finetune    round 0 (no telemetry): train with defaults; data emphasis = worst check.
+      6. targeted_data     worst check fails on >= SUGGEST_CHECK_FAIL_RATE of items.
+      7. epochs-1          worse than the champion and final loss < SUGGEST_OVERFIT_LOSS (overfit).
+      8. lr*0.5            loss curve rose at the end / diverged.
+      9. epochs+1          loss still fell >= SUGGEST_UNDERFIT_DROP over the last quarter.
+     10. targeted_data     weakest rubric axis mean < SUGGEST_WEAK_RUBRIC.
+     11. rank_up           two rejections in a row and VRAM headroom (< VRAM_STEP_UP_BELOW): r x2.
+     12. targeted_data     fallback: more rows like the lowest-scoring items.
+    Returns {"change", "changes" (ftm plan --change k=v overrides, may be empty), "hypothesis",
+    "rationale"}.
+    """
+    t = telemetry or {}
+    cfg = t.get("train_config") or {}
+    pool = data_stats.get("pool_total", 0) or 0
+    tried_rejected = [p.get("changes") or {} for p in plan_history if p.get("accepted") is False]
+    score = metrics.get("score")
+    score_s = _f(score)
+
+    def out(change: str, changes: dict[str, Any], hypothesis: str, rationale: str) -> dict[str, Any] | None:
+        if changes and changes in tried_rejected:
+            return None
+        return {"change": change, "changes": changes, "hypothesis": shell_safe(hypothesis), "rationale": rationale}
+
+    def pick() -> dict[str, Any] | None:
+        if pool < defaults.MIN_TRAIN_ROWS:
+            return out("add_data", {}, f"Growing the training pool from {pool} to at least "
+                       f"{defaults.RECOMMENDED_TRAIN_ROWS} rows raises the score above {score_s}.",
+                       f"Only {pool} trainable rows (minimum {defaults.MIN_TRAIN_ROWS}); every other change is "
+                       "noise until there is enough data. Add real rows first, then synthetic rows that mirror them.")
+        if (t.get("oom_retries") or 0) >= defaults.MAX_OOM_RETRIES:
+            b, ga, seq = int(cfg.get("batch_size") or t.get("batch_size") or 1), \
+                int(cfg.get("grad_accum") or t.get("grad_accum") or 1), int(cfg.get("seq_len") or t.get("seq_len") or 1024)
+            changes = ({"batch_size": b // 2, "grad_accum": ga * 2} if b > 1
+                       else {"seq_len": max(defaults.MIN_SEQ_LEN, seq // 2), "grad_accum": ga * 2})
+            r = out("hardware_down", changes, "Training without OOM retries (smaller micro-batch) gives a "
+                    "stable run whose score is at least the champion's.",
+                    f"Training needed {t.get('oom_retries')} OOM retries, so it ran degraded; shrink the micro-batch "
+                    "deliberately instead.")
+            if r:
+                return r
+        if (data_stats.get("usage_corrections") or 0) > 0:
+            n = data_stats["usage_corrections"]
+            return out("add_feedback_rows", {}, f"Training on the {n} user correction(s) from real usage raises "
+                       f"quality on the user's own inputs (score above {score_s}).",
+                       f"{n} correction(s) were given through rate_output since the last round; they are the most "
+                       "direct signal of what the user wants and become source=feedback rows at `ftm data build`.")
+        src = metrics.get("by_source") or {}
+        real_q = (src.get("real") or {}).get("score")
+        syn_q = (src.get("synthetic") or {}).get("score")
+        if real_q is not None and syn_q is not None and syn_q - real_q > defaults.SYNTH_REAL_GAP_WARN:
+            return out("add_real_data", {}, f"Adding real (or closely real-like) rows closes the real-vs-synthetic "
+                       f"gap: real score rises from {_f(real_q)} toward {_f(syn_q)}.",
+                       f"Synthetic items score {_f(syn_q)} but real ones {_f(real_q)} (gap > "
+                       f"{defaults.SYNTH_REAL_GAP_WARN}): the synthetic data is off-distribution.")
+        by_check = metrics.get("by_check") or {}
+        worst = min(by_check.items(), key=lambda kv: (kv[1] if kv[1] is not None else 1.0, kv[0]), default=None)
+        worst_fails = worst is not None and worst[1] is not None and 1 - worst[1] >= defaults.SUGGEST_CHECK_FAIL_RATE
+        if not t and champion_metrics is None:
+            focus = f" Emphasise rows that satisfy `{worst[0]}` (pass rate {_pct(worst[1])})." if worst_fails else ""
+            return out("first_finetune", {}, f"Fine-tuning on the current {pool}-row pool with default settings "
+                       f"beats the untuned base (score {score_s}).",
+                       "This was the baseline round; the first change is training itself." + focus)
+        if worst_fails:
+            n_rows = max(20, pool // 10)
+            return out(f"targeted_data:check:{worst[0]}", {},
+                       f"Adding ~{n_rows} rows whose answers satisfy the {worst[0]} check raises its pass rate from "
+                       f"{_pct(worst[1])} to at least {_pct(min(1.0, (worst[1] or 0) + 0.15))}.",
+                       f"`{worst[0]}` is the most-failed check ({_pct(1 - worst[1])} of items fail).")
+        epochs = int(cfg.get("epochs") or defaults.EPOCHS)
+        lr = float(cfg.get("learning_rate") or defaults.LEARNING_RATE)
+        final_loss = _num(t.get("final_loss"))
+        signals = _loss_signals(t.get("loss_curve"))
+        champ_score = (champion_metrics or {}).get("score")
+        if (champ_score is not None and score is not None and score < champ_score - defaults.SCORE_MARGIN
+                and final_loss is not None and final_loss < defaults.SUGGEST_OVERFIT_LOSS and epochs > 1):
+            r = out("epochs-1", {"epochs": epochs - 1}, f"Training {epochs - 1} epoch(s) instead of {epochs} "
+                    f"reduces overfitting and lifts the score above the champion's {_f(champ_score)}.",
+                    f"Final train loss {_f(final_loss)} is very low while the score fell below the champion's.")
+            if r:
+                return r
+        if signals["unstable"]:
+            r = out("lr*0.5", {"learning_rate": lr * 0.5}, f"Halving the learning rate to {lr * 0.5:g} gives a "
+                    f"stable loss curve and a score above {score_s}.",
+                    "The loss rose at the end of training (or ended above where it started): the step size is too large.")
+            if r:
+                return r
+        if signals["underfit"] and epochs < defaults.SUGGEST_MAX_EPOCHS:
+            r = out("epochs+1", {"epochs": epochs + 1}, f"Training {epochs + 1} epochs instead of {epochs} "
+                    f"lowers the loss further and lifts the score above {score_s}.",
+                    f"Loss was still falling ({_pct(signals.get('tail_drop'))} over the last quarter): undertrained.")
+            if r:
+                return r
+        rub = [(k, v.get("mean")) for k, v in (metrics.get("by_rubric") or {}).items() if v.get("mean") is not None]
+        weakest = min(rub, key=lambda kv: (kv[1], kv[0]), default=None)
+        if weakest and weakest[1] < defaults.SUGGEST_WEAK_RUBRIC:
+            return out(f"targeted_data:rubric:{weakest[0]}", {},
+                       f"Adding rows that model excellent {weakest[0]} raises its judge mean from "
+                       f"{weakest[1]:.2f} to at least {min(5.0, weakest[1] + 0.5):.2f}.",
+                       f"`{weakest[0]}` is the weakest rubric axis (mean {weakest[1]:.2f}/5); see the judge evidence above.")
+        last_two = [p.get("accepted") for p in plan_history[-2:]]
+        r_now = int(cfg.get("lora_r") or t.get("lora_r") or 0)
+        vram_frac = (_num(t.get("peak_vram_mb")) or 0) / (_num(t.get("vram_total_mb")) or 1) if t.get("vram_total_mb") else None
+        if (len(last_two) == 2 and last_two == [False, False] and 0 < r_now < defaults.SUGGEST_MAX_LORA_R
+                and vram_frac is not None and vram_frac < defaults.VRAM_STEP_UP_BELOW):
+            r = out("rank_up", {"lora_r": r_now * 2, "lora_alpha": r_now * 4},
+                    f"Doubling LoRA rank to {r_now * 2} gives the adapter enough capacity to beat the champion.",
+                    f"Two rejections in a row with VRAM headroom ({_pct(vram_frac)} peak): capacity may be the limit.")
+            if r:
+                return r
+        return out("targeted_data:lowest_items", {}, f"Adding rows like the lowest-scoring item types lifts "
+                   f"the score above {score_s}.",
+                   "No single dominant failure: target the kinds of input where the model scored lowest.")
+
+    result = pick()
+    if result is None:  # every hyper-parameter rule was already tried and rejected
+        result = {"change": "targeted_data:lowest_items", "changes": {},
+                  "hypothesis": f"Adding rows like the lowest-scoring item types lifts the score above {score_s}.",
+                  "rationale": "Hyper-parameter changes were already tried without success; improve the data."}
+    return result
+
+
+# ---- gathering ------------------------------------------------------------------------------
+
+
+def _count_rows(path: Path) -> int:
+    if not path.exists():
+        return 0
+    with open(path, encoding="utf-8-sig") as f:
+        return sum(1 for line in f if line.strip())
+
+
+def _since(rows: list[dict[str, Any]], ts: str | None) -> list[dict[str, Any]]:
+    if not ts:
+        return rows
+    cut = parse_iso(ts)
+    keep = []
+    for r in rows:
+        try:
+            if parse_iso(str(r.get("ts"))) > cut:
+                keep.append(r)
+        except (TypeError, ValueError):
+            keep.append(r)
+    return keep
+
+
+def usage_summary(rows: list[dict[str, Any]], forbidden: set[tuple[str, ...]]) -> dict[str, Any]:
+    ratings = [r["rating"] for r in rows if isinstance(r.get("rating"), (int, float))]
+    return {"n": len(rows), "mean_rating": round(sum(ratings) / len(ratings), 2) if ratings else None,
+            "low": sum(1 for x in ratings if x <= 2),
+            "corrections": sum(1 for r in rows if r.get("correction")),
+            "comments": [safe_snippet(r["comment"], forbidden) for r in rows if r.get("comment")][:8]}
+
+
+def gather_data_stats(pp: ProjectPaths, usage_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Trainable pool by source, as `ftm data build` would see it (golden, duplicate, near-golden
+    and invalid rows excluded: the golden rows stay in data/real|synthetic files, so raw line
+    counts overstate the pool by up to GOLDEN_SIZE). Falls back to raw counts if stats fail."""
+    from .data import data_stats
+    try:
+        tp = data_stats(pp)["train_pool"]
+        pool = {s: int((tp.get("by_source") or {}).get(s, 0)) for s in ("real", "synthetic", "feedback")}
+        total = int(tp.get("rows", sum(pool.values())))
+    except (FtmError, OSError, KeyError, TypeError, ValueError):
+        # r<NNN>-ratings.jsonl corrections are golden items: `ftm data build` drops them as golden duplicates
+        pool = {s: sum(_count_rows(p) for p in sorted(pp.source_dir(s).glob("*.jsonl"))
+                       if not p.name.endswith("-ratings.jsonl"))
+                for s in ("real", "synthetic", "feedback")}
+        total = max(0, sum(pool.values()) - _count_rows(pp.golden))
+    return {"pool": pool, "pool_total": total, "golden": _count_rows(pp.golden),
+            "usage_corrections": sum(1 for r in usage_rows if r.get("correction"))}
+
+
+def plan_history(pp: ProjectPaths, round: int, accepted_now: bool) -> list[dict[str, Any]]:
+    decided = {int(e["round"]): bool(e.get("accepted")) for e in read_jsonl(pp.ledger)
+               if isinstance(e, dict) and isinstance(e.get("round"), int)}
+    hist = []
+    for r in range(1, round + 1):
+        plan = read_json(pp.round_dir(r) / "plan.json", default=None)
+        if plan is None:
+            continue
+        hist.append({"round": r, "hypothesis": plan.get("hypothesis", ""), "changes": plan.get("changes") or {},
+                     "accepted": accepted_now if r == round else decided.get(r)})
+    return hist
+
+
+# ---- feedback.md ----------------------------------------------------------------------------
+
+
+def _describe_check(check: dict[str, Any]) -> str:
+    t = check.get("type")
+    return {
+        "json_valid": "output must parse as JSON",
+        "json_schema": "output must match the spec's JSON schema",
+        "max_chars": f"output must be at most {check.get('value')} characters",
+        "regex": f"output must match /{check.get('pattern')}/",
+        "not_regex": f"output must not match /{check.get('pattern')}/",
+        "field_match": f"values at `{check.get('path')}` must overlap the reference",
+        "exact_match": "output must equal the reference",
+        "no_extra_text": "no text outside the JSON value",
+    }.get(str(t), str(t))
+
+
+def render_feedback(ctx: dict[str, Any]) -> str:
+    """feedback.md text (§12) from the gathered context (pure)."""
+    m, cm, spec = ctx["metrics"], ctx.get("champion_metrics"), ctx["spec"]
+    fb: set[tuple[str, ...]] = ctx["forbidden"]
+    items, outputs, judgments = ctx["items"], ctx["outputs"], ctx["judgments"]
+    r = ctx["round"]
+    L: list[str] = [f"# Round {r} feedback: {ctx['project']}", ""]
+
+    # Outcome
+    before = ctx["champion_before"] if ctx["champion_before"] is not None else "none"
+    after = ctx["champion_after"] if ctx["champion_after"] is not None else "none"
+    verdict = "ACCEPTED" if ctx["accepted"] else "REJECTED"
+    L += ["## Outcome", "", f"**{verdict}**. Champion before: {before}; after: {after}."]
+    if ctx.get("paused"):
+        L.append(f"Loop **paused**: {ctx['pause_reason']}.")
+    L.append("")
+    L += [f"- {x}" for x in ctx["reasons"]]
+    L += ["", "| metric | this round | champion |", "|---|---|---|"]
+    for k in ("check_pass_rate", "quality", "score", "win_rate", "tokens_per_sec", "judge_user_agreement"):
+        L.append(f"| {k} | {_f(m.get(k))} | {_f((cm or {}).get(k)) if cm else 'n/a'} |")
+    L.append("")
+
+    # Acceptance criteria
+    L += ["## Acceptance criteria", "", "| id | criterion | metric | value | threshold | met |", "|---|---|---|---|---|---|"]
+    for cid, c in (m.get("by_criterion") or {}).items():
+        met = "n/a" if c.get("met") is None else ("yes" if c["met"] else "**no**")
+        desc = " ".join(str(c.get("description", "")).split()).replace("|", "/")
+        L.append(f"| {cid} | {desc} | {c.get('metric')} | {_f(c.get('value'))} | {_f(c.get('threshold'))} | {met} |")
+    if not m.get("by_criterion"):
+        L.append("| - | no acceptance criteria in spec | | | | |")
+    L.append("")
+
+    # Failing checks
+    L += ["## Failing checks", ""]
+    try:
+        from .graders import resolved_checks
+        check_defs = dict(resolved_checks(spec))
+    except FtmError:
+        check_defs = {}
+    clusters: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        for name, ok in it["checks"].items():
+            if not ok:
+                clusters.setdefault(name, []).append(it)
+    if not clusters:
+        L.append("No check failures." if any(it["checks"] for it in items) else "The spec has no deterministic checks.")
+    # checks failing on exactly the same items share a root cause: report them as one cluster
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for name, failed in clusters.items():
+        groups.setdefault(tuple(it["id"] for it in failed), []).append(name)
+    for ids, names in sorted(groups.items(), key=lambda kv: (-len(kv[0]), sorted(kv[1]))):
+        names = sorted(names)
+        failed = clusters[names[0]]
+        descs = []
+        for name in names:
+            check = check_defs.get(name) or next((c for n, c in check_defs.items()
+                                                  if name.split(":", 1)[-1] == n or c.get("name") == name), None)
+            descs.append(_describe_check(check) if check else "check failed")
+        label = ", ".join(f"**{n}**" for n in names)
+        together = " together" if len(names) > 1 else ""
+        L.append(f"- {label}: {len(ids)}/{len(items)} items fail{together} ({'; '.join(descs)}).")
+        reasons: dict[str, int] = {}
+        for it in failed:
+            details = outputs.get(it["id"], {}).get("check_details") or {}
+            for why in {details.get(n) for n in names if details.get(n)}:
+                key = safe_snippet(why, fb)
+                reasons[key] = reasons.get(key, 0) + 1
+        for why, n in sorted(reasons.items(), key=lambda kv: -kv[1])[:defaults.FEEDBACK_MAX_EXAMPLES]:
+            L.append(f"  - reason ({n}x): {why}")
+        for it in failed[:defaults.FEEDBACK_MAX_EXAMPLES]:
+            L.append(f"  - {it['id']} ({it['source']}) output: \"{safe_snippet(outputs.get(it['id'], {}).get('output'), fb)}\"")
+    L.append("")
+
+    # Rubric
+    L += ["## Rubric axes (lowest first)", ""]
+    rub = sorted(((k, v) for k, v in (m.get("by_rubric") or {}).items() if v.get("mean") is not None),
+                 key=lambda kv: kv[1]["mean"])
+    if not rub:
+        L.append("No judge scores recorded.")
+    for axis, v in rub:
+        champ = f", champion {v['champion_mean']:.2f}" if v.get("champion_mean") is not None else ""
+        L.append(f"- **{axis}**: mean {v['mean']:.2f}/5 over {v['n']} items{champ}.")
+        low = sorted((j for j in judgments.values() if isinstance((j.get("candidate_scores") or {}).get(axis), (int, float))
+                      and j["candidate_scores"][axis] < 5 and j.get("evidence")),
+                     key=lambda j: (j["candidate_scores"][axis], str(j.get("id"))))
+        for j in low[:defaults.FEEDBACK_MAX_EXAMPLES]:
+            L.append(f"  - {j['id']} candidate scored {j['candidate_scores'][axis]}; judge evidence "
+                     f"{safe_snippet(j['evidence'], fb)}")
+    L.append("")
+
+    # User ratings
+    ratings = ctx["ratings"]
+    L += ["## User ratings", ""]
+    if ctx.get("veto"):
+        L.append("**The user vetoed this round.**")
+    if not ratings:
+        L.append("The user did not rate items this round.")
+    else:
+        vals = [x["rating"] for x in ratings.values()]
+        L.append(f"{len(vals)} item(s) rated, mean {sum(vals) / len(vals):.2f}/5; judge-user agreement "
+                 f"{_f(m.get('judge_user_agreement'))}.")
+        for x in ratings.values():
+            extra = f" - \"{safe_snippet(x['comment'], fb)}\"" if x.get("comment") else ""
+            corr = " (correction given)" if x.get("correction") else ""
+            L.append(f"- {x['id']}: {x['rating']}/5{extra}{corr}")
+        if ctx.get("feedback_file"):
+            L.append(f"Corrections were saved as feedback rows in `{ctx['feedback_file']}` (they are golden items, "
+                     "so `ftm data build` drops them as near-golden; use them as models for NEW rows).")
+    L.append("")
+
+    # MCP usage
+    u = ctx["usage"]
+    L += ["## MCP usage ratings since the last round", ""]
+    if not u["n"]:
+        L.append("No `rate_output` ratings since the last round.")
+    else:
+        L.append(f"{u['n']} rating(s), mean {_f(u['mean_rating'], 2)}/5, {u['low']} rated <= 2, "
+                 f"{u['corrections']} correction(s) (become source=feedback rows at the next `ftm data build`).")
+        L += [f"- \"{c}\"" for c in u["comments"]]
+    L.append("")
+
+    # Per-source
+    L += ["## Per-source quality", "", "| source | n | check_pass_rate | quality | score |", "|---|---|---|---|---|"]
+    for s, v in (m.get("by_source") or {}).items():
+        L.append(f"| {s} | {v['n']} | {_f(v.get('check_pass_rate'))} | {_f(v.get('quality'))} | {_f(v.get('score'))} |")
+    src = m.get("by_source") or {}
+    rq, sq = (src.get("real") or {}).get("score"), (src.get("synthetic") or {}).get("score")
+    if rq is not None and sq is not None:
+        gap = sq - rq
+        note = (f"**Gap {gap:+.3f} > {defaults.SYNTH_REAL_GAP_WARN}: synthetic data is off-distribution.**"
+                if abs(gap) > defaults.SYNTH_REAL_GAP_WARN else f"Synthetic vs real gap {gap:+.3f} (ok).")
+        L += ["", note]
+    L.append("")
+
+    # Hardware
+    t = ctx["telemetry"]
+    L += ["## Hardware", ""]
+    peak, total = _num(t.get("peak_vram_mb")), _num(t.get("vram_total_mb"))
+    L.append(f"- peak VRAM: {f'{peak:.0f} / {total:.0f} MB ({100 * peak / total:.0f}%)' if peak and total else 'n/a'}")
+    L.append(f"- tokens/s: {_f(m.get('tokens_per_sec'), 1)} (target {ctx['min_tps']})")
+    L.append(f"- chosen quant: {m.get('chosen_quant') or 'n/a'}")
+    if t:
+        L.append(f"- OOM retries: {t.get('oom_retries', 'n/a')}; train time: {_f(_num(t.get('train_seconds')), 0)} s; "
+                 f"precision {t.get('precision', 'n/a')}, seq_len {t.get('seq_len', 'n/a')}, batch "
+                 f"{t.get('batch_size', 'n/a')} x {t.get('grad_accum', 'n/a')}, LoRA r {t.get('lora_r', 'n/a')}")
+    else:
+        L.append("- training: none this round (no telemetry.json; baseline or untrained model)")
+    L.append("")
+
+    # Suggestion
+    s = ctx["suggestion"]
+    change_args = " ".join(f"--change {k}={v}" for k, v in (s.get("changes") or {}).items())
+    L += ["## Suggested next change", "",
+          f"**{s['change']}**" + (f" (`{change_args}`)" if change_args else ""), "",
+          f"Hypothesis: {s['hypothesis']}", "", f"Why: {s['rationale']}", "",
+          f"Next: generate any targeted data, then `ftm plan --hypothesis \"{shell_safe(s['hypothesis'])}\""
+          + (f" {change_args}" if change_args else "") + "`.", ""]
+    return "\n".join(L)
+
+
+# ---- decide ---------------------------------------------------------------------------------
+
+
+def _prune(pp: ProjectPaths, client: OllamaOps, rounds: list[int]) -> tuple[list[str], list[str]]:
+    pruned, warnings = [], []
+    for r in rounds:
+        name = pp.ollama_model(r)
+        try:
+            existed = client.delete(name)
+            if existed is not False:
+                pruned.append(name)
+        except Exception as e:  # noqa: BLE001 - pruning is best-effort
+            if not _is_missing(e):
+                warnings.append(f"could not remove {name}: {e}")
+        rd = pp.round_dir(r)
+        if rd.exists():
+            for f in rd.rglob("*.gguf"):
+                try:
+                    f.unlink()
+                except OSError as e:
+                    warnings.append(f"could not delete {f}: {e}")
+            for leftover in (rd / "export_tmp", rd / "merged"):  # export_tmp: an interrupted export
+                if leftover.is_dir():
+                    shutil.rmtree(leftover, ignore_errors=True)
+    return pruned, warnings
+
+
+def decide(paths: Paths, pp: ProjectPaths, project: Project, spec: Any, round: int,
+           ollama_client: OllamaOps | None = None) -> dict[str, Any]:
+    """Accept or reject `round`, promote/prune models, write metrics/decision/feedback, update state."""
+    rd = pp.round_dir(round)
+    data = load_round_inputs(pp, round)
+    metrics = compute_metrics(pp, spec, round)
+    write_json(rd / "metrics.json", metrics)
+    veto = bool((read_json(rd / "veto.json", default={}) or {}).get("veto"))
+
+    champ_before = project.champion_round
+    champion_metrics = None
+    if champ_before is not None and champ_before != round:
+        champion_metrics = read_metrics(pp, champ_before)
+        if champion_metrics is None:
+            champion_metrics = compute_metrics(pp, spec, champ_before)
+    if round == 0 or champ_before is None or champ_before == round:
+        accepted = True
+        reasons = ["PASS round 0 / first model: the baseline is always accepted as the starting champion"]
+        if veto:
+            reasons.append("NOTE the user vetoed the baseline; it stays champion only until a round beats it")
+    else:
+        accepted, reasons = accept_rule(metrics, champion_metrics, spec, veto)
+
+    client = ollama_client or default_client()
+    pruned: list[str] = []
+    warnings: list[str] = []
+    if accepted:
+        try:
+            client.copy(pp.ollama_model(round), pp.ollama_latest)
+        except FtmError as e:
+            if e.code != "MODEL_MISSING":
+                raise
+            # past `trained`, plain `ftm export` is WRONG_STATE: only --reexport rebuilds the measured model
+            cmd = f"ftm export --reexport --round {round} --project {project.name}"
+            raise FtmError("MODEL_MISSING", e.message,
+                           hint=f"Round {round}'s Ollama model {pp.ollama_model(round)} was removed after its export. "
+                                f"Rebuild it with `{cmd}` (same quant; the round's eval/judge/rating results are "
+                                "kept), then run `ftm decide` again.",
+                           retryable=True, next_actions=[cmd]) from e
+        except Exception as e:
+            raise FtmError("OLLAMA_ERROR", f"Could not copy {pp.ollama_model(round)} to {pp.ollama_latest}: {e}",
+                           hint="Check that Ollama is running and `ollama list` shows the round's model, then "
+                                "run `ftm decide` again.", retryable=True) from e
+        registry_update(paths, project.name, champion=pp.ollama_model(round), latest=pp.ollama_latest,
+                        round=round, task=spec_get(spec, "task", ""), metrics=key_metrics(metrics))
+        keep = {round, champ_before}
+        pruned, warnings = _prune(pp, client, [r for r in range(round) if r not in keep])
+        project.champion_round = round
+        project.consecutive_rejections = 0
+    else:
+        project.consecutive_rejections += 1
+        pruned, warnings = _prune(pp, client, [round])
+
+    pause: list[str] = []
+    if not accepted and project.consecutive_rejections >= defaults.PLATEAU_ROUNDS:
+        pause.append(f"plateau: {project.consecutive_rejections} consecutive rejected rounds")
+    free = free_gb(paths.home)
+    if free < defaults.DISK_RESERVE_GB + defaults.DISK_PAUSE_MARGIN_GB:
+        pause.append(f"disk: only {free:.1f} GB free (need {defaults.DISK_RESERVE_GB + defaults.DISK_PAUSE_MARGIN_GB:.1f} GB); "
+                     "run `ftm prune` or free space")
+
+    # context for the suggestion + feedback
+    ledger = [e for e in read_jsonl(pp.ledger) if isinstance(e, dict)]
+    last_ts = next((e.get("ts") for e in reversed(ledger) if isinstance(e.get("round"), int) and e["round"] < round), None)
+    usage_rows = _since([u for u in read_jsonl(pp.usage_ratings) if isinstance(u, dict)], last_ts)
+    golden_inputs = [render_input(o.get("input")) for o in data["outputs"]]
+    golden_inputs += [render_input([m for m in (g.get("messages") or []) if m.get("role") == "user"])
+                      for g in read_jsonl(pp.golden) if isinstance(g, dict)]
+    forbidden = forbidden_ngrams(golden_inputs)
+    telemetry = dict(data["telemetry"])
+    telemetry["train_config"] = read_json(rd / "train_config.json", default={}) or {}
+    if not data["telemetry"]:
+        telemetry = {}
+    history = plan_history(pp, round, accepted)
+    stats = gather_data_stats(pp, usage_rows)
+    suggestion = suggest_next_change(metrics, champion_metrics, telemetry, history, stats)
+    plan = read_json(rd / "plan.json", default={}) or {}
+    hypothesis = plan.get("hypothesis") or ("baseline: untuned base model" if round == 0 else "")
+
+    champ_after = project.champion_round
+    paused = bool(pause)
+    pause_reason = "; ".join(pause) if pause else None
+    decision = {"round": round, "accepted": accepted, "reasons": reasons, "champion_before": champ_before,
+                "champion_after": champ_after, "veto": veto, "paused": paused, "pause_reason": pause_reason,
+                "pruned": pruned, "warnings": warnings, "suggestion": suggestion, "created": now_iso()}
+    write_json(rd / "decision.json", decision)
+    items = item_scores(data["outputs"], data["judgments"], data["ratings"], rubric_axes(spec))
+    feedback_file = pp.source_dir("feedback") / f"{round_name(round)}-ratings.jsonl"
+    ctx = {"project": project.name, "round": round, "accepted": accepted, "reasons": reasons,
+           "champion_before": champ_before, "champion_after": champ_after, "paused": paused,
+           "pause_reason": pause_reason, "metrics": metrics, "champion_metrics": champion_metrics, "spec": spec,
+           "items": items, "outputs": {str(o.get("id")): o for o in data["outputs"]},
+           # judge evidence names blind slots A/B: carry each item's mapping so it is never read as the candidate's
+           "judgments": unblinded_judgments(data["judgments"], read_key_items(pp, round)),
+           "ratings": data["ratings"], "veto": veto,
+           "usage": usage_summary(usage_rows, forbidden), "telemetry": data["telemetry"],
+           "min_tps": min_tokens_per_sec(spec),
+           "suggestion": suggestion, "forbidden": forbidden,
+           "feedback_file": str(feedback_file) if feedback_file.exists() else None}
+    atomic_write_text(rd / "feedback.md", render_feedback(ctx))
+
+    ledger_append(pp, {"round": round, "hypothesis": hypothesis, "accepted": accepted,
+                       "metrics": key_metrics(metrics), "reasons": reasons, "champion_round": champ_after,
+                       "suggestion": suggestion["change"]})
+    if paused:
+        project.pause_reason = pause_reason
+        project.set_state("paused", f"round {round} {'accepted' if accepted else 'rejected'}; paused: {pause_reason}")
+    else:
+        project.pause_reason = None
+        project.set_state("decided", f"round {round} {'accepted' if accepted else 'rejected'}")
+    project.save(pp)
+    return {"round": round, "accepted": accepted, "reasons": reasons, "champion_before": champ_before,
+            "champion_after": champ_after, "state": project.state, "pause_reason": pause_reason,
+            "metrics": key_metrics(metrics), "suggestion": suggestion, "pruned": pruned, "warnings": warnings,
+            "metrics_path": str(rd / "metrics.json"), "decision_path": str(rd / "decision.json"),
+            "feedback_path": str(rd / "feedback.md")}
+

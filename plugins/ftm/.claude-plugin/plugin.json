@@ -1,0 +1,42 @@
+{
+  "name": "ftm",
+  "version": "0.1.0",
+  "description": "Fine-tune me: Claude interviews you, builds a dataset, fine-tunes Qwen3-1.7B on your own GPU with QLoRA, judges every round against a frozen eval set, and serves the champion through Ollama and an MCP tool.",
+  "author": {
+    "name": "denizbalakrishnan",
+    "url": "https://github.com/denizbalakrishnan"
+  },
+  "homepage": "https://github.com/denizbalakrishnan/ftm",
+  "repository": "https://github.com/denizbalakrishnan/ftm",
+  "license": "MIT",
+  "keywords": ["fine-tuning", "qlora", "lora", "local-llm", "ollama", "gguf", "qwen3", "mcp", "self-improving"],
+  "network": {
+    "hosts": [
+      "127.0.0.1",
+      "localhost",
+      "huggingface.co",
+      "*.huggingface.co",
+      "*.hf.co",
+      "pypi.org",
+      "files.pythonhosted.org",
+      "download.pytorch.org",
+      "github.com",
+      "raw.githubusercontent.com",
+      "*.githubusercontent.com"
+    ]
+  },
+  "userConfig": {
+    "home": {
+      "type": "string",
+      "title": "ftm home directory",
+      "description": "ftm home dir; empty = ~/ftm. Keep it short on Windows, e.g. C:\\ftm",
+      "default": ""
+    },
+    "ollama_url": {
+      "type": "string",
+      "title": "Ollama URL",
+      "description": "Base URL of the local Ollama server that serves and evaluates the models.",
+      "default": "http://127.0.0.1:11434"
+    }
+  }
+}

@@ -1,0 +1,79 @@
+# Demo task used to test ftm end to end.
+name: notes2json
+task: "Turn messy meeting notes into a JSON list of concrete action items."
+system_prompt: >-
+  You extract action items from meeting notes. Reply with JSON only, no prose and no code fences:
+  {"items": [{"task": string, "owner": string or null, "due": string or null, "priority": "high"|"medium"|"low"}]}.
+  Only include real commitments someone agreed to do. Use the owner's name as written. Keep due dates as written
+  (e.g. "Friday", "2026-03-04"); use null when absent. Priority is "high" only when the notes signal urgency,
+  "low" when it is optional or nice-to-have, otherwise "medium". If there are no action items return {"items": []}.
+input_description: "Informal meeting notes, 3-30 lines, with typos, abbreviations, side chatter and decisions."
+output_description: "A JSON object with an items array; each item has task, owner, due, priority."
+output_format: json
+json_schema:
+  type: object
+  required: [items]
+  properties:
+    items:
+      type: array
+      items:
+        type: object
+        required: [task, owner, due, priority]
+        properties:
+          task: {type: string}
+          owner: {type: [string, "null"]}
+          due: {type: [string, "null"]}
+          priority: {type: string, enum: [high, medium, low]}
+preferences: "Short task phrasing starting with a verb. Never invent owners or dates."
+acceptance_criteria:
+  - id: AC-001
+    description: "Output is valid JSON that matches the schema, with no extra text"
+    verify: check
+    metric: check_pass_rate
+    threshold: 0.95
+  - id: AC-002
+    description: "Owners match the reference action items (no invented owners)"
+    verify: check
+    metric: "check:owners"
+    threshold: 0.85
+  - id: AC-003
+    description: "Extracted items are complete and accurate per the judge"
+    verify: judge
+    metric: "rubric:accuracy"
+    threshold: 0.75
+  - id: AC-004
+    description: "Overall quality score"
+    verify: judge
+    metric: quality
+    threshold: 0.75
+checks:
+  - {type: json_valid}
+  - {type: json_schema}
+  - {type: max_chars, value: 4000}
+  - {name: owners, type: field_match, path: "items[].owner", min_ratio: 0.8}
+  # the string "null" instead of JSON null passes the schema (owner/due may be strings); catch it here
+  - {name: no_null_strings, type: not_regex, pattern: "\"(owner|due)\": *\"(null|None|unknown|n/a)\"", flags: i}
+rubric:
+  - id: accuracy
+    description: "Every real commitment is captured; nothing invented; owners and due dates are right."
+    anchors:
+      "1": "Mostly wrong or missing items, or invented commitments."
+      "3": "Most items found, but one is missing/invented or an owner/date is wrong."
+      "5": "All commitments captured exactly; no invented items, owners or dates."
+    weight: 2
+  - id: phrasing
+    description: "Tasks are short, start with a verb and are understandable without the notes."
+    anchors:
+      "1": "Rambling or copied sentences."
+      "3": "Mostly clear, some long or vague tasks."
+      "5": "Every task is crisp and verb-first."
+    weight: 1
+  - id: priority
+    description: "Priorities follow the rule: high only for urgency, low for optional."
+    anchors:
+      "1": "Priorities look random."
+      "3": "Mostly sensible, one or two off."
+      "5": "All priorities follow the rule."
+    weight: 1
+generation: {temperature: 0.2, max_tokens: 768, num_ctx: 4096}
+targets: {min_tokens_per_sec: 15}

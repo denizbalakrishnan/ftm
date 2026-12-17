@@ -1,0 +1,398 @@
+from __future__ import annotations
+
+import pytest
+from g_round_fixtures import (
+    FakeOllama,
+    golden_input,
+    judgment,
+    make_project,
+    out_row,
+    spec,
+    write_judgments,
+    write_outputs,
+)
+
+from ftm import decide as D
+from ftm import defaults
+from ftm.project import Project, registry_load
+from ftm.util import FtmError, append_jsonl, read_json, read_jsonl, sha256_file, write_json, write_jsonl
+
+
+@pytest.fixture(autouse=True)
+def plenty_of_disk(monkeypatch):
+    monkeypatch.setattr(D, "free_gb", lambda path: 100.0)
+
+
+def _pool(pp, n=120):
+    write_jsonl(pp.source_dir("real") / "notes.jsonl",
+                [{"id": f"r{i}", "messages": [{"role": "user", "content": f"x {i}"},
+                                              {"role": "assistant", "content": "ok"}], "source": "real"}
+                 for i in range(n)])
+
+
+def _round(pp, r, *, cand_wins=True, n=10, tps=30.0, plan=True, telemetry=None):
+    """A judged + rated round r (r > 0 is pairwise against the previous champion)."""
+    rows = [out_row(i, output=f"ok r{r} {i}", passed=(True, i != 0)) for i in range(n)]
+    write_outputs(pp, r, rows, tps=tps)
+    pref = "candidate" if cand_wins else "champion"
+    js = [judgment(i, 4 if cand_wins else 2, 4, None if r == 0 else (3, 3), None if r == 0 else pref,
+                   evidence="minor wording issue") for i in range(n)]
+    write_judgments(pp, r, js)
+    write_jsonl(pp.round_dir(r) / "ratings.jsonl", [])
+    if plan and r > 0:
+        write_json(pp.round_dir(r) / "plan.json", {"round": r, "hypothesis": f"hypothesis {r}", "changes": {}})
+    write_json(pp.round_dir(r) / "export.json", {"chosen_quant": "Q4_K_M", "candidates": [], "ollama_model": f"r{r}"})
+    if telemetry is not None:
+        write_json(pp.round_dir(r) / "telemetry.json", telemetry)
+
+
+def _decide(paths, pp, r, client, s=None):
+    project = Project.load(pp)
+    project.round = r
+    project.state = "rated"
+    rep = D.decide(paths, pp, project, s or spec(), r, ollama_client=client)
+    return rep, Project.load(pp)
+
+
+# ---- whole flow ----------------------------------------------------------------------------
+
+def test_round0_is_accepted_and_promoted(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated", n_golden=10)
+    _pool(pp)
+    _round(pp, 0)
+    client = FakeOllama({"ftm-demo:r000"})
+    rep, project = _decide(paths, pp, 0, client)
+    assert rep["accepted"] and rep["champion_after"] == 0 and rep["state"] == "decided"
+    assert client.copies == [("ftm-demo:r000", "ftm-demo:latest")]
+    assert project.champion_round == 0 and project.consecutive_rejections == 0 and project.state == "decided"
+    reg = registry_load(paths)["projects"]["demo"]
+    assert reg["champion"] == "ftm-demo:r000" and reg["latest"] == "ftm-demo:latest" and reg["round"] == 0
+    assert reg["task"] == spec()["task"] and "score" in reg["metrics"]
+    rd = pp.round_dir(0)
+    for f in ("metrics.json", "decision.json", "feedback.md"):
+        assert (rd / f).exists()
+    dec = read_json(rd / "decision.json")
+    assert {"accepted", "reasons", "champion_before", "champion_after"} <= set(dec)
+    led = read_jsonl(pp.ledger)
+    assert len(led) == 1 and led[0]["round"] == 0 and led[0]["accepted"] is True
+    assert led[0]["hypothesis"].startswith("baseline") and "score" in led[0]["metrics"]
+    assert rep["suggestion"]["change"] == "first_finetune"
+
+
+def test_accept_then_prune_keeps_previous_champion(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated")
+    _pool(pp)
+    client = FakeOllama({f"ftm-demo:r{r:03d}" for r in range(4)})
+    _round(pp, 0)
+    _decide(paths, pp, 0, client)
+    _round(pp, 1, cand_wins=True)
+    (pp.round_dir(0) / "model-q4.gguf").write_bytes(b"x")
+    rep, project = _decide(paths, pp, 1, client)
+    assert rep["accepted"] and project.champion_round == 1
+    assert rep["pruned"] == []  # round 0 is the previous champion: kept
+    assert (pp.round_dir(0) / "model-q4.gguf").exists()
+    _round(pp, 2, cand_wins=True)
+    rep, project = _decide(paths, pp, 2, client)
+    assert rep["pruned"] == ["ftm-demo:r000"]
+    assert not (pp.round_dir(0) / "model-q4.gguf").exists()
+    assert "ftm-demo:r001" in client.models and "ftm-demo:r002" in client.models
+    assert client.copies[-1] == ("ftm-demo:r002", "ftm-demo:latest")
+    assert registry_load(paths)["projects"]["demo"]["round"] == 2
+
+
+def test_reject_counts_prunes_candidate_and_pauses_on_plateau(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated")
+    _pool(pp)
+    client = FakeOllama({f"ftm-demo:r{r:03d}" for r in range(5)})
+    _round(pp, 0)
+    _decide(paths, pp, 0, client)
+    for r in (1, 2, 3):
+        _round(pp, r, cand_wins=False)
+        rep, project = _decide(paths, pp, r, client)
+        assert not rep["accepted"] and project.champion_round == 0
+        assert project.consecutive_rejections == r
+        assert f"ftm-demo:r{r:03d}" in client.deleted
+        assert any(x.startswith("FAIL win_rate") for x in rep["reasons"])
+    assert project.state == "paused" and "plateau" in project.pause_reason
+    assert rep["state"] == "paused"
+    assert "ftm-demo:r000" in client.models  # champion never pruned
+    assert len(client.copies) == 1
+    dec = read_json(pp.round_dir(3) / "decision.json")
+    assert dec["paused"] and dec["champion_before"] == 0 and dec["champion_after"] == 0
+
+
+def test_accept_resets_rejections(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated")
+    _pool(pp)
+    client = FakeOllama()
+    _round(pp, 0)
+    _decide(paths, pp, 0, client)
+    _round(pp, 1, cand_wins=False)
+    _decide(paths, pp, 1, client)
+    _round(pp, 2, cand_wins=True)
+    rep, project = _decide(paths, pp, 2, client)
+    assert rep["accepted"] and project.consecutive_rejections == 0 and project.champion_round == 2
+
+
+def test_veto_and_slow_model_reject(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated")
+    _pool(pp)
+    client = FakeOllama()
+    _round(pp, 0)
+    _decide(paths, pp, 0, client)
+    _round(pp, 1, cand_wins=True)
+    write_json(pp.round_dir(1) / "veto.json", {"veto": True})
+    rep, _ = _decide(paths, pp, 1, client)
+    assert not rep["accepted"] and any("vetoed" in r for r in rep["reasons"])
+    _round(pp, 2, cand_wins=True, tps=5.0)
+    rep, _ = _decide(paths, pp, 2, client)
+    assert not rep["accepted"] and any(r.startswith("FAIL tokens_per_sec") for r in rep["reasons"])
+
+
+def test_disk_pause(tmp_path, monkeypatch):
+    paths, pp, _ = make_project(tmp_path, state="rated")
+    _pool(pp)
+    _round(pp, 0)
+    monkeypatch.setattr(D, "free_gb", lambda path: defaults.DISK_RESERVE_GB + 1.0)
+    rep, project = _decide(paths, pp, 0, FakeOllama())
+    assert rep["accepted"] and project.state == "paused" and project.pause_reason.startswith("disk")
+
+
+def test_ollama_failure_on_accept_changes_nothing(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated")
+    _round(pp, 0)
+    with pytest.raises(FtmError) as e:
+        _decide(paths, pp, 0, FakeOllama(fail_copy=True))
+    assert e.value.code == "OLLAMA_ERROR" and e.value.retryable
+    project = Project.load(pp)
+    assert project.state == "rated" and project.champion_round is None
+    assert not pp.ledger.exists() and not (pp.round_dir(0) / "decision.json").exists()
+    assert registry_load(paths) == {"projects": {}}
+    # retry succeeds
+    rep, project = _decide(paths, pp, 0, FakeOllama())
+    assert rep["accepted"] and len(read_jsonl(pp.ledger)) == 1
+
+
+def test_prune_tolerates_missing_and_failing_deletes(tmp_path):
+    _, pp, _ = make_project(tmp_path)
+
+    class Grumpy(FakeOllama):
+        def delete(self, model):
+            if model.endswith("r000"):
+                raise FtmError("NOT_FOUND", "model not found")
+            if model.endswith("r001"):
+                raise RuntimeError("disk on fire")
+            return super().delete(model)
+
+    pruned, warnings = D._prune(pp, Grumpy({"ftm-demo:r002"}), [0, 1, 2, 3])
+    assert pruned == ["ftm-demo:r002"]
+    assert len(warnings) == 1 and "disk on fire" in warnings[0]
+
+
+# ---- feedback.md ---------------------------------------------------------------------------
+
+def test_feedback_sections_and_no_verbatim_golden_inputs(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated", n_golden=6)
+    _pool(pp)
+    _round(pp, 0)
+    _decide(paths, pp, 0, FakeOllama())
+    # round 1: outputs echo the input, the judge quotes it, the user comments with it
+    rows = [out_row(i, output=f"Sure. {golden_input(i)} That is all.", passed=(True, False),
+                    details={"starts_ok": f"no match in {golden_input(i)[:60]}"}) for i in range(6)]
+    write_outputs(pp, 1, rows, tps=25.0)
+    write_judgments(pp, 1, [judgment(i, 2, 3, (4, 4), "champion",
+                                     evidence=f"It copies '{golden_input(i)}' instead of summarising") for i in range(6)])
+    write_jsonl(pp.round_dir(1) / "ratings.jsonl", [{"id": "g000", "rating": 1, "comment": f"bad: {golden_input(0)}",
+                                                     "correction": "ok fixed"}])
+    write_json(pp.round_dir(1) / "plan.json", {"round": 1, "hypothesis": "more data helps", "changes": {}})
+    write_json(pp.round_dir(1) / "telemetry.json", {"peak_vram_mb": 3500, "vram_total_mb": 4096, "oom_retries": 0,
+                                                     "train_seconds": 600, "final_loss": 0.9,
+                                                     "loss_curve": [[i, 2.0 - i * 0.01] for i in range(20)]})
+    write_json(pp.round_dir(1) / "export.json", {"chosen_quant": "Q5_K_M"})
+    led = read_jsonl(pp.ledger)
+    append_jsonl(pp.usage_ratings, {"output_id": "u-old", "ts": "2000-01-01T00:00:00Z", "rating": 1,
+                                    "comment": "ancient comment", "correction": ""})
+    append_jsonl(pp.usage_ratings, {"output_id": "u1", "ts": "2999-01-01T00:00:00Z", "rating": 2,
+                                    "comment": "too formal for me", "correction": "ok casual"})
+    assert led
+    rep, _ = _decide(paths, pp, 1, FakeOllama())
+    text = (pp.round_dir(1) / "feedback.md").read_text(encoding="utf-8")
+    for header in ("## Outcome", "## Acceptance criteria", "## Failing checks", "## Rubric axes",
+                   "## User ratings", "## MCP usage ratings since the last round", "## Per-source quality",
+                   "## Hardware", "## Suggested next change"):
+        assert header in text, header
+    for i in range(6):
+        gi = golden_input(i)
+        assert gi not in text
+        assert gi[:40] not in text and gi[-40:] not in text
+    assert "[...]" in text
+    assert "starts_ok" in text and "6/6 items fail" in text
+    assert "REJECTED" in text and "AC-003" in text
+    assert "too formal for me" in text and "ancient comment" not in text
+    assert "1 correction(s)" in text
+    assert "Q5_K_M" in text and "85%" in text
+    # usage correction since the last round drives the suggestion
+    assert rep["suggestion"]["change"] == "add_feedback_rows"
+    assert rep["suggestion"]["hypothesis"] in text
+
+
+def test_safe_snippet_redacts_and_truncates():
+    forbidden = D.forbidden_ngrams(["The quick brown fox jumps over the lazy dog", "hi there you"])
+    s = D.safe_snippet("Answer: the QUICK brown fox jumps over it. Also hi there you!", forbidden)
+    assert "quick" not in s.lower() and "hi there you" not in s
+    assert s.startswith("Answer: [...]") and "over it" not in s or "[...]" in s
+    assert D.safe_snippet("a|b\nc", set()) == "a/b c"
+    long = D.safe_snippet("word " * 100, set(), limit=20)
+    assert len(long) == 20 and long.endswith("…")
+    assert D.safe_snippet(None, forbidden) == ""
+
+
+# ---- suggest_next_change rules ---------------------------------------------------------------
+
+STATS = {"pool": {"real": 200, "synthetic": 100, "feedback": 0}, "pool_total": 300, "usage_corrections": 0}
+TEL = {"peak_vram_mb": 3000, "vram_total_mb": 4096, "oom_retries": 0, "final_loss": 0.8, "lora_r": 16,
+       "batch_size": 1, "grad_accum": 16, "seq_len": 1024,
+       "loss_curve": [[i, 1.0] for i in range(20)],
+       "train_config": {"epochs": 2, "learning_rate": 2e-4, "lora_r": 16, "batch_size": 1, "grad_accum": 16,
+                        "seq_len": 1024}}
+M = {"score": 0.7, "by_check": {"max_chars": 1.0}, "by_rubric": {"accuracy": {"mean": 4.2}},
+     "by_source": {"real": {"score": 0.7}, "synthetic": {"score": 0.72}}}
+CM = {"score": 0.69}
+
+
+def _s(metrics=None, champ=CM, tel=TEL, hist=(), stats=STATS):
+    return D.suggest_next_change(metrics or M, champ, tel, list(hist), stats)
+
+
+def test_suggest_returns_exactly_one_change_with_hypothesis():
+    s = _s()
+    assert set(s) == {"change", "changes", "hypothesis", "rationale"}
+    assert s["change"] == "targeted_data:lowest_items" and s["hypothesis"].endswith(".")
+
+
+def test_suggest_rule_priority():
+    assert _s(stats={**STATS, "pool_total": 10})["change"] == "add_data"
+    tel = {**TEL, "oom_retries": defaults.MAX_OOM_RETRIES}
+    assert _s(tel=tel)["changes"] == {"seq_len": 512, "grad_accum": 32}
+    tel = {**TEL, "oom_retries": 2, "train_config": {**TEL["train_config"], "batch_size": 4, "grad_accum": 4}}
+    assert _s(tel=tel)["changes"] == {"batch_size": 2, "grad_accum": 8}
+    assert _s(stats={**STATS, "usage_corrections": 3})["change"] == "add_feedback_rows"
+    gap = {**M, "by_source": {"real": {"score": 0.4}, "synthetic": {"score": 0.8}}}
+    assert _s(gap)["change"] == "add_real_data"
+    assert _s(champ=None, tel={})["change"] == "first_finetune"
+    failing = {**M, "by_check": {"max_chars": 1.0, "json_valid": 0.6}}
+    s = _s(failing)
+    assert s["change"] == "targeted_data:check:json_valid" and "40% of items fail" in s["rationale"]
+
+
+def test_suggest_training_dynamics():
+    overfit = {**TEL, "final_loss": 0.05}
+    s = _s({**M, "score": 0.5}, champ={"score": 0.7}, tel=overfit)
+    assert s["change"] == "epochs-1" and s["changes"] == {"epochs": 1}
+    rising = {**TEL, "loss_curve": [[i, 1.0 - 0.04 * i] for i in range(15)] + [[15 + i, 1.0] for i in range(5)]}
+    s = _s(tel=rising)
+    assert s["change"] == "lr*0.5" and s["changes"] == {"learning_rate": 1e-4}
+    falling = {**TEL, "loss_curve": [[i, 2.0 - 0.08 * i] for i in range(20)]}
+    s = _s(tel=falling)
+    assert s["change"] == "epochs+1" and s["changes"] == {"epochs": 3}
+    # same change already tried and rejected -> next rule
+    s = _s(tel=falling, hist=[{"round": 1, "changes": {"epochs": 3}, "accepted": False}])
+    assert s["change"] != "epochs+1"
+
+
+def test_suggest_rubric_and_rank_up():
+    weak = {**M, "by_rubric": {"accuracy": {"mean": 2.5}, "style": {"mean": 4.5}}}
+    assert _s(weak)["change"] == "targeted_data:rubric:accuracy"
+    hist = [{"round": 1, "changes": {}, "accepted": False}, {"round": 2, "changes": {}, "accepted": False}]
+    tel = {**TEL, "peak_vram_mb": 2000}
+    s = _s(tel=tel, hist=hist)
+    assert s["change"] == "rank_up" and s["changes"] == {"lora_r": 32, "lora_alpha": 64}
+    assert _s(tel={**TEL, "peak_vram_mb": 4000}, hist=hist)["change"] == "targeted_data:lowest_items"
+
+
+def test_feedback_groups_checks_failing_on_the_same_items(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated")
+    _pool(pp)
+    rows = [out_row(i, output="nope", passed=(False, False)) if i < 3 else out_row(i) for i in range(8)]
+    write_outputs(pp, 0, rows)
+    write_jsonl(pp.round_dir(0) / "ratings.jsonl", [])
+    _decide(paths, pp, 0, FakeOllama())
+    text = (pp.round_dir(0) / "feedback.md").read_text(encoding="utf-8")
+    assert "**max_chars**, **starts_ok**: 3/8 items fail together" in text
+    assert "at most 80 characters; output must match /^ok/" in text
+    assert "training: none this round" in text
+
+
+# ---- review fixes ----------------------------------------------------------------------------
+
+def test_data_stats_pool_excludes_golden_rows_kept_in_data_files(tmp_path):
+    _, pp, _ = make_project(tmp_path, n_golden=40)
+    golden = read_jsonl(pp.golden)
+    extra = [{"id": f"r{i}", "source": "real", "messages": [{"role": "user", "content": f"unrelated request {i}"},
+                                                            {"role": "assistant", "content": "ok"}]}
+             for i in range(20)]
+    write_jsonl(pp.source_dir("real") / "notes.jsonl", golden + extra)  # freeze-golden leaves rows in place
+    write_json(pp.golden_lock, {"ids": [g["id"] for g in golden], "sha256": sha256_file(pp.golden), "count": 40})
+    stats = D.gather_data_stats(pp, [])
+    assert stats["pool_total"] == 20 and stats["pool"]["real"] == 20
+    # 20 trainable rows < MIN_TRAIN_ROWS: the suggestion must ask for data
+    assert D.suggest_next_change(M, CM, TEL, [], stats)["change"] == "add_data"
+
+
+def test_suggested_hypothesis_is_safe_to_paste_into_a_shell_command():
+    failing = {**M, "by_check": {"json_valid": 0.5}}
+    for s in (_s(failing), _s({**M, "by_rubric": {"accuracy": {"mean": 2.0}}})):
+        assert not any(ch in s["hypothesis"] for ch in '`"$'), s["hypothesis"]
+    assert D.shell_safe('a `b` "c" $d') == "a 'b' 'c' d"
+
+
+def test_prune_removes_interrupted_export_leftovers(tmp_path):
+    _, pp, _ = make_project(tmp_path)
+    tmp = pp.round_dir(1) / "export_tmp" / "merged"
+    tmp.mkdir(parents=True)
+    (tmp / "model.safetensors").write_bytes(b"x")
+    (pp.round_dir(1) / "eval").mkdir(parents=True)
+    (pp.round_dir(1) / "eval" / "outputs.jsonl").write_text("{}\n", encoding="utf-8")
+    D._prune(pp, FakeOllama(), [1])
+    assert not (pp.round_dir(1) / "export_tmp").exists()
+    assert (pp.round_dir(1) / "eval" / "outputs.jsonl").exists()  # eval results are kept
+
+
+def test_feedback_shows_judge_evidence_with_the_ab_mapping(tmp_path):
+    """Review ml#1: evidence written about slot A must not read as the candidate's when A was the champion."""
+    paths, pp, _ = make_project(tmp_path, state="rated", n_golden=6)
+    _pool(pp)
+    _round(pp, 0)
+    _decide(paths, pp, 0, FakeOllama())
+    _round(pp, 1)
+    # a judgments.jsonl recorded before evidence was prefixed: the key says A was the champion
+    write_judgments(pp, 1, [judgment(i, 3, 4, (4, 4), "champion", evidence="accuracy A: Tom due Friday invented")
+                            for i in range(6)])
+    write_json(pp.round_dir(1) / "judge" / "key.json",
+               {"round": 1, "items": {f"g{i:03d}": {"A": "champion", "B": "candidate"} for i in range(6)}})
+    _decide(paths, pp, 1, FakeOllama())
+    text = (pp.round_dir(1) / "feedback.md").read_text(encoding="utf-8")
+    rubric = text.split("## Rubric axes", 1)[1].split("## ", 1)[0]
+    lines = [ln for ln in rubric.splitlines() if "Tom due Friday" in ln]
+    assert lines and all("[A=champion, B=candidate] accuracy A:" in ln for ln in lines)
+    assert not any("scored 3: accuracy A" in ln for ln in lines)
+
+
+def test_missing_round_model_points_to_reexport(tmp_path):
+    """Review state#1: in `rated`, plain `ftm export` is WRONG_STATE; the hint must say --reexport."""
+    paths, pp, _ = make_project(tmp_path, state="rated", n_golden=10)
+    _pool(pp)
+    _round(pp, 0)
+
+    class Missing(FakeOllama):
+        def copy(self, source, destination):
+            raise FtmError("MODEL_MISSING", f"Ollama has no model {source}.", hint="old hint")
+    with pytest.raises(FtmError) as e:
+        _decide(paths, pp, 0, Missing())
+    assert e.value.code == "MODEL_MISSING" and "ftm export --reexport --round 0 --project demo" in e.value.hint
+    assert e.value.next_actions == ["ftm export --reexport --round 0 --project demo"]
+    fallback = D._HttpOllama()
+    fallback._request = lambda method, path, body: type("R", (), {"status_code": 404})()
+    with pytest.raises(FtmError) as e:
+        fallback.copy("ftm-demo:r000", "ftm-demo:latest")
+    assert e.value.code == "MODEL_MISSING" and "ftm export --reexport" in e.value.hint

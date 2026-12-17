@@ -1,0 +1,59 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    name: engine (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        working-directory: plugins/ftm/engine
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      # pyproject sets `default-groups = []` (users' light env gets no pytest/ruff), so the dev
+      # group must be named on every sync and run.
+      - name: Install (light env + dev tools, from the lockfile)
+        run: uv sync --frozen --group dev --python 3.11
+
+      # Bug-class rules only (syntax errors, undefined names, broken comparisons, unused imports): ruff's default
+      # rule set grows between releases, and a style rule must not turn CI red on its own.
+      - name: Lint
+        run: uv run --frozen --group dev ruff check --select E9,F63,F7,F82,F401 src tests
+
+      - name: Test (default markers; GPU/Ollama/slow tests are opt-in)
+        run: uv run --frozen --group dev pytest -q
+
+      - name: Light env never imports torch
+        shell: bash
+        run: uv run --frozen --group dev python -c "import ftm.cli, ftm.mcp_server, sys; assert 'torch' not in sys.modules, 'torch imported in the light env'"
+
+  manifests:
+    name: plugin manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: JSON manifests parse
+        run: |
+          for f in .claude-plugin/marketplace.json plugins/ftm/.claude-plugin/plugin.json plugins/ftm/.mcp.json; do
+            python3 -m json.tool "$f" > /dev/null
+            echo "ok $f"
+          done
+      - name: Skills stay under 500 lines
+        run: |
+          for f in plugins/ftm/skills/*/SKILL.md; do
+            n=$(wc -l < "$f"); echo "$f: $n lines"; test "$n" -lt 500
+          done

@@ -1,0 +1,18 @@
+{
+  "name": "ftm-marketplace",
+  "description": "ftm: Claude fine-tunes a small local model (Qwen3-1.7B) to you, in a self-improving loop, and serves it through Ollama.",
+  "owner": {
+    "name": "denizbalakrishnan",
+    "url": "https://github.com/denizbalakrishnan"
+  },
+  "plugins": [
+    {
+      "name": "ftm",
+      "source": "./plugins/ftm",
+      "description": "Interview -> data -> QLoRA fine-tune of Qwen3-1.7B on your own GPU -> judged evaluation -> Ollama, repeated until the model is good at your task.",
+      "version": "0.1.0",
+      "category": "machine-learning",
+      "tags": ["fine-tuning", "qlora", "local-llm", "ollama", "qwen3", "mcp"]
+    }
+  ]
+}

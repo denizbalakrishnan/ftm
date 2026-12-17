@@ -1,0 +1,43 @@
+[project]
+name = "ftm"
+version = "0.1.0"
+description = "Fine-tune-me: a self-improving local fine-tuning engine driven by Claude"
+license = "MIT"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "mcp>=2.3,<3",
+    "httpx>=0.27,<1",
+    "pyyaml>=6,<7",
+]
+
+[project.scripts]
+ftm = "ftm.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+default-groups = []  # users' light env gets no pytest/ruff; dev: `uv sync --group dev`
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ftm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "gpu: needs a CUDA GPU and the train venv",
+    "ollama: needs a running Ollama server",
+    "slow: long-running",
+]
+addopts = "-m 'not gpu and not ollama and not slow'"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
