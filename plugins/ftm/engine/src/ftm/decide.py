@@ -319,7 +319,10 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
                        f"gap: real score rises from {_f(real_q)} toward {_f(syn_q)}.",
                        f"Synthetic items score {_f(syn_q)} but real ones {_f(real_q)} (gap > "
                        f"{defaults.SYNTH_REAL_GAP_WARN}): the synthetic data is off-distribution.")
-        by_check = metrics.get("by_check") or {}
+        # after a rejection the next round builds on the champion (its data and config), so its weaknesses are the
+        # target, not the rejected model's own regressions
+        on_champion = last.get("accepted") is False and bool((champion_metrics or {}).get("by_check"))
+        by_check = (champion_metrics if on_champion else metrics).get("by_check") or {}
         worst = min(by_check.items(), key=lambda kv: (kv[1] if kv[1] is not None else 1.0, kv[0]), default=None)
         worst_fails = worst is not None and worst[1] is not None and 1 - worst[1] >= defaults.SUGGEST_CHECK_FAIL_RATE
         if not t and champion_metrics is None:
@@ -334,15 +337,17 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
             if shape:  # say HOW it fails, so the data targets the cause (and differs from other shapes' data)
                 kind, n, total = shape
                 does, rows = SHAPE_ADVICE[kind]
+                whose = "the champion's " if on_champion else ""
                 r = out(f"targeted_data:check:{worst[0]}:{kind}", {},
                         f"Adding ~{n_rows} {rows} raises the {worst[0]} pass rate from {target}.",
-                        f"`{worst[0]}` is the most-failed check ({_pct(1 - worst[1])} of items fail); {n} of {total} "
-                        f"of its failures {does}.")
+                        f"`{worst[0]}` is {whose}most-failed check ({_pct(1 - worst[1])} of items fail); {n} of "
+                        f"{total} of its failures {does}.")
             else:
                 r = out(f"targeted_data:check:{worst[0]}", {},
                         f"Adding ~{n_rows} rows whose answers satisfy the {worst[0]} check raises its pass rate from "
                         f"{target}.",
-                        f"`{worst[0]}` is the most-failed check ({_pct(1 - worst[1])} of items fail).")
+                        f"`{worst[0]}` is {'the champion' + chr(39) + 's ' if on_champion else ''}most-failed check "
+                        f"({_pct(1 - worst[1])} of items fail).")
             if r:
                 return r
         epochs = int(cfg.get("epochs") or defaults.EPOCHS)
@@ -764,7 +769,9 @@ def decide(paths: Paths, pp: ProjectPaths, project: Project, spec: Any, round: i
     history = plan_history(pp, round, accepted)
     stats = gather_data_stats(pp, usage_rows)
     suggestion = suggest_next_change(metrics, champion_metrics, telemetry, history, stats,
-                                     check_shapes=failure_shapes(data["outputs"]))
+                                     check_shapes=failure_shapes(
+                                         data["outputs"] if accepted or champ_before is None else
+                                         read_jsonl(pp.round_dir(champ_before) / "eval" / "outputs.jsonl")))
     plan = read_json(rd / "plan.json", default={}) or {}
     hypothesis = plan.get("hypothesis") or ("baseline: untuned base model" if round == 0 else "")
 
