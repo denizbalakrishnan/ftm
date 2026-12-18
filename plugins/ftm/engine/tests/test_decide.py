@@ -356,6 +356,11 @@ def test_suggest_targets_how_the_worst_check_fails():
     assert s["change"] == "targeted_data:check:owners:missing" and "list all of them" in s["hypothesis"]
     # no counts (or no dominant shape): the generic suggestion as before
     assert D.suggest_next_change(m, CM, TEL, [], STATS)["change"] == "targeted_data:check:owners"
+    # after a rejected training-change round the target is the champion's worst check, not the rejected model's
+    hist = [{"round": 3, "changes": {"learning_rate": 1e-4}, "accepted": False}]
+    champ = {**CM, "by_check": {"owners": 0.625, "json_valid": 0.4}}
+    s = D.suggest_next_change(m, champ, TEL, hist, STATS)
+    assert s["change"] == "targeted_data:check:json_valid" and "the champion's most-failed check" in s["rationale"]
     # right after a rejected data round the check-targeted data is not suggested again, whatever its shape (the
     # fallback asks for data of a different kind)
     hist = [{"round": 2, "changes": {}, "accepted": False}]
