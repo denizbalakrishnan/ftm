@@ -403,10 +403,15 @@ def resolve_train_config(hw: dict[str, Any], history: list[dict[str, Any]] | Non
             # cap, below it): that always cuts rows, and cut-off answers teach the model to stop mid-output.
             # Keep the config and say what the user can change instead.
             longest = (data_stats or {}).get("max_tokens", (data_stats or {}).get("p99_tokens"))
-            reasons.append(
-                f"{peaked} at batch 1; seq_len {seq_len} is kept because a smaller "
-                f"window would cut training rows (longest {longest if longest is not None else 'unknown'} tokens): "
-                f"lower lora_r (`ftm plan --change lora_r={max(4, r // 2)}`) or close programs using VRAM")
+            kept = (f"{peaked} at batch 1; seq_len {seq_len} is kept because a smaller window would cut training "
+                    f"rows (longest {longest if longest is not None else 'unknown'} tokens)")
+            if device == "cuda" and usable > 0 and ratio <= 1.0:
+                # measured to fit (tight is fine: the GPU is simply used fully); shrinking the adapter would only
+                # cost quality
+                reasons.append(kept + ": tight but measured to fit, nothing to change")
+            else:
+                reasons.append(kept + f": lower lora_r (`ftm plan --change lora_r={max(4, r // 2)}`) or close "
+                               "programs using VRAM")
             batch = 1
         elif oom or ratio > defaults.VRAM_STEP_DOWN_ABOVE:
             new_batch = max(1, t_batch // 2)

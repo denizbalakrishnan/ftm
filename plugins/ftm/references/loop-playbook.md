@@ -41,7 +41,7 @@ Then choose exactly one change. If you deviate from the suggestion, say why in o
 | Loss noisy or spiking, NaN, or quality unstable between rounds | hyperparameter: `learning_rate` × 0.5 | "A lower learning rate stabilises training." |
 | Many rows, varied task, quality plateaued with data changes | hyperparameter: `lora_r` ×2 (and `lora_alpha` ×2) | "More adapter capacity fits the task better." |
 | VRAM headroom (feedback.md "VRAM headroom": need vs free) < 70%, no OOM | hardware: `batch_size` ×2 with `grad_accum` ÷2 (same effective batch, faster) | "Larger batches use the GPU fully; same quality, faster rounds." |
-| OOM retries or VRAM headroom > 92% | hardware: `batch_size` ÷2 (with `grad_accum` ×2); at batch 1, `lora_r` ÷2 (a smaller `seq_len` would cut training rows) | "Smaller memory footprint avoids OOM retries." |
+| OOM retries or VRAM headroom > 92% | hardware: `batch_size` ÷2 (with `grad_accum` ×2); at batch 1 only after an OOM retry or a need above 100% of the free VRAM, `lora_r` ÷2 (a smaller `seq_len` would cut training rows; at batch 1 and ≤ 100% the run is tight but fits: change nothing) | "Smaller memory footprint avoids OOM retries." |
 | Long inputs truncated (outputs miss content from the end of long inputs) | hardware: `seq_len` up if VRAM allows, else data: shorter inputs | "A longer window covers whole inputs." |
 | Rejected only by the speed rule | none of the above; the export already tries smaller quants. Tell the user; consider a lower `targets.min_tokens_per_sec` only in a new project | - |
 

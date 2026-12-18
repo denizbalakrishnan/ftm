@@ -336,6 +336,11 @@ def test_display_gpu_below_first_run_minimum_trains_on_measured_need():
     # tight budget: never step up to batch 2 (the old peak/total ratio said 64% and would have)
     assert any(r.startswith("last run needed 92% of the VRAM free now (2.60 GB + 0.2 GB") and r.endswith(
         "keeping batch 1") for r in cfg.reasons)
+    # round 4: the last run (2618 MB) needs 95% of that budget - tight but measured to fit, so no advice to
+    # shrink the adapter (that would only cost quality)
+    cfg = resolve_train_config(win(2.6), GTX1650_HIST + [run(3, 2618)], {}, GTX1650_DATA)
+    msg = next(r for r in cfg.reasons if r.startswith("last run needed 95%"))
+    assert msg.endswith("tight but measured to fit, nothing to change") and "lora_r" not in msg
 
 
 def test_measured_need_still_refuses_when_too_little_is_free():
