@@ -207,7 +207,9 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
     "usage_corrections"}.
 
     Rules, in priority order (a hyper-parameter rule is skipped when exactly the same `changes`
-    were already tried in a rejected round):
+    were already tried in a rejected round; the targeted_data rules are skipped right after a rejected
+    data round (empty `changes`), whose rows `ftm data build` now leaves out, so the next round tries
+    a training change on the champion's data instead of the same kind of data again):
       1. add_data          pool_total < MIN_TRAIN_ROWS: add real rows, then matching synthetic.
       2. hardware_down     training hit MAX_OOM_RETRIES OOMs: halve batch (or seq_len), double accum.
       3. add_feedback_rows MCP usage corrections exist since the last round: train on them.
@@ -228,11 +230,15 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
     cfg = t.get("train_config") or {}
     pool = data_stats.get("pool_total", 0) or 0
     tried_rejected = [p.get("changes") or {} for p in plan_history if p.get("accepted") is False]
+    last = plan_history[-1] if plan_history else {}
+    data_just_rejected = last.get("accepted") is False and not (last.get("changes") or {}) and last.get("round", 0) > 0
     score = metrics.get("score")
     score_s = _f(score)
 
     def out(change: str, changes: dict[str, Any], hypothesis: str, rationale: str) -> dict[str, Any] | None:
         if changes and changes in tried_rejected:
+            return None
+        if data_just_rejected and change.startswith("targeted_data"):
             return None
         return {"change": change, "changes": changes, "hypothesis": shell_safe(hypothesis), "rationale": rationale}
 
@@ -277,10 +283,12 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
                        "This was the baseline round; the first change is training itself." + focus)
         if worst_fails:
             n_rows = max(20, pool // 10)
-            return out(f"targeted_data:check:{worst[0]}", {},
+            r = out(f"targeted_data:check:{worst[0]}", {},
                        f"Adding ~{n_rows} rows whose answers satisfy the {worst[0]} check raises its pass rate from "
                        f"{_pct(worst[1])} to at least {_pct(min(1.0, (worst[1] or 0) + 0.15))}.",
                        f"`{worst[0]}` is the most-failed check ({_pct(1 - worst[1])} of items fail).")
+            if r:
+                return r
         epochs = int(cfg.get("epochs") or defaults.EPOCHS)
         lr = float(cfg.get("learning_rate") or defaults.LEARNING_RATE)
         final_loss = _num(t.get("final_loss"))
@@ -308,10 +316,12 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
         rub = [(k, v.get("mean")) for k, v in (metrics.get("by_rubric") or {}).items() if v.get("mean") is not None]
         weakest = min(rub, key=lambda kv: (kv[1], kv[0]), default=None)
         if weakest and weakest[1] < defaults.SUGGEST_WEAK_RUBRIC:
-            return out(f"targeted_data:rubric:{weakest[0]}", {},
+            r = out(f"targeted_data:rubric:{weakest[0]}", {},
                        f"Adding rows that model excellent {weakest[0]} raises its judge mean from "
                        f"{weakest[1]:.2f} to at least {min(5.0, weakest[1] + 0.5):.2f}.",
                        f"`{weakest[0]}` is the weakest rubric axis (mean {weakest[1]:.2f}/5); see the judge evidence above.")
+            if r:
+                return r
         last_two = [p.get("accepted") for p in plan_history[-2:]]
         r_now = int(cfg.get("lora_r") or t.get("lora_r") or 0)
         vram_frac = (_num(t.get("peak_vram_mb")) or 0) / (_num(t.get("vram_total_mb")) or 1) if t.get("vram_total_mb") else None
@@ -327,10 +337,13 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
                    "No single dominant failure: target the kinds of input where the model scored lowest.")
 
     result = pick()
-    if result is None:  # every hyper-parameter rule was already tried and rejected
+    if result is None:  # every applicable rule was skipped (already tried and rejected)
+        why = ("The last data change was rejected and no training rule applies: try data of a DIFFERENT kind "
+               "(other input categories, or real rows from the user) rather than more of the same."
+               if data_just_rejected else "Hyper-parameter changes were already tried without success; improve the data.")
         result = {"change": "targeted_data:lowest_items", "changes": {},
                   "hypothesis": f"Adding rows like the lowest-scoring item types lifts the score above {score_s}.",
-                  "rationale": "Hyper-parameter changes were already tried without success; improve the data."}
+                  "rationale": why}
     return result
 
 

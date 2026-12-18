@@ -396,3 +396,18 @@ def test_missing_round_model_points_to_reexport(tmp_path):
     with pytest.raises(FtmError) as e:
         fallback.copy("ftm-demo:r000", "ftm-demo:latest")
     assert e.value.code == "MODEL_MISSING" and "ftm export --reexport" in e.value.hint
+
+
+def test_suggest_does_not_repeat_a_just_rejected_data_change():
+    failing = {**M, "by_check": {"max_chars": 1.0, "owners": 0.6}}
+    hist = [{"round": 1, "changes": {}, "accepted": True}, {"round": 2, "changes": {}, "accepted": False}]
+    # with a training signal: the training rule wins instead of more of the same data
+    falling = {**TEL, "loss_curve": [[i, 2.0 - 0.08 * i] for i in range(20)]}
+    s = _s(failing, tel=falling, hist=hist)
+    assert s["change"] == "epochs+1"
+    # nothing else applies: the fallback is data again, but it says to change the kind of data
+    s = _s(failing, hist=hist)
+    assert s["change"].startswith("targeted_data") and "DIFFERENT kind" in s["rationale"]
+    # after an accepted data round the targeted rule is still first
+    ok_hist = [{"round": 1, "changes": {}, "accepted": True}]
+    assert _s(failing, tel=falling, hist=ok_hist)["change"] == "targeted_data:check:owners"

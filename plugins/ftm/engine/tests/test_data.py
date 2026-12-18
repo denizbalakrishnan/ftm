@@ -481,3 +481,21 @@ def test_near_golden_catches_short_and_punctuation_variants():
     for other in ("where is my parcel", "cancel my subscription please", "turn the lights on",
                   "the quarterly report must go to anna by friday", ""):
         assert ix.max_similarity(other)[0] < defaults.NEAR_GOLDEN_JACCARD, other
+
+
+def test_build_leaves_out_synthetic_rows_of_rejected_rounds(pp, tmp_path):
+    from ftm.data import data_stats, rejected_rounds
+    seed_data(pp, tmp_path, real=30, syn=40, fb=5)
+    freeze_golden(pp, None, size=12)
+    add_data(pp, None, write_jsonl(tmp_path / "src" / "r2.jsonl", io_rows(10)), "synthetic", round=2)
+    add_data(pp, None, write_jsonl(tmp_path / "src" / "r2real.jsonl", io_rows(4)), "real", round=2)
+    spec = text_spec()
+    before = build_round_data(pp, spec, 3)["rows"]
+    (pp.round_dir(2)).mkdir(parents=True, exist_ok=True)
+    (pp.round_dir(2) / "decision.json").write_text(json.dumps({"round": 2, "accepted": False}), encoding="utf-8")
+    assert rejected_rounds(pp) == {2}
+    m = build_round_data(pp, spec, 3)
+    assert m["rows"] == before - 10  # the 10 synthetic rows go; the 4 real rows of that round stay
+    assert m["dropped_counts"]["rejected_round"] == 10
+    assert all(d["round"] == 2 for d in m["dropped"] if d["reason"] == "rejected_round")
+    assert data_stats(pp)["train_pool"]["dropped_counts"]["rejected_round"] == 10

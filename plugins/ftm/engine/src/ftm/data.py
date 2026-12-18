@@ -717,13 +717,37 @@ class _GoldenIndex:
         return best, best_i
 
 
+def rejected_rounds(pp: ProjectPaths) -> set[int]:
+    """Rounds whose decision.json says rejected. Their synthetic rows were the rejected change."""
+    out: set[int] = set()
+    if not pp.rounds.exists():
+        return out
+    for d in pp.rounds.glob("r[0-9][0-9][0-9]"):
+        dec = read_json(d / "decision.json", default=None)
+        if isinstance(dec, dict) and dec.get("accepted") is False:
+            out.add(int(d.name[1:]))
+    return out
+
+
+def _row_round(r: dict[str, Any]) -> int | None:
+    v = (r.get("meta") or {}).get("round")
+    try:
+        return int(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _assemble_pool(pp: ProjectPaths, spec: Spec | None, golden: list[dict[str, Any]],
                    golden_ids: set[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Training pool after every filter, and the dropped rows with reasons.
 
     Priority on duplicates: feedback (usage corrections first) > real > synthetic.
+    Synthetic rows added for a rejected round are left out (`rejected_round`): that data WAS the rejected
+    change, and keeping it would make every later round "champion + rejected data + new change" instead of
+    one change against the champion. Real and feedback rows are never left out. The rows stay on disk.
     """
     stored, invalid = _load_data_rows(pp)
+    rejected = rejected_rounds(pp)
     corrections, correction_problems = usage_corrections(pp)
     order = {"feedback": 0, "real": 1, "synthetic": 2}
     candidates = corrections + sorted(stored, key=lambda r: order[r["source"]])
@@ -743,6 +767,9 @@ def _assemble_pool(pp: ProjectPaths, spec: Spec | None, golden: list[dict[str, A
         reason: str | None = None
         if r["id"] in golden_ids:
             reason = "golden"
+        elif r["source"] == "synthetic" and _row_round(r) in rejected:
+            reason = "rejected_round"
+            base["round"] = _row_round(r)
         elif key in golden_keys:
             reason = "golden_duplicate"
         elif key in seen_keys:

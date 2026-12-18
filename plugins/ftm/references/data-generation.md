@@ -107,4 +107,7 @@ Before importing, Read ~3 random rows per file and reject the batch if any of th
 
 After import, `ftm data stats` shows counts per source; after `ftm data build`,
 `data_manifest.json` lists dropped rows with reasons (`duplicate`, `golden_duplicate`,
-`near_golden`, or a target problem such as an output failing the spec's format).
+`near_golden`, `rejected_round`, or a target problem such as an output failing the spec's format).
+`rejected_round` means the synthetic rows were added for a round that was rejected: they were that
+round's change and stay out of later rounds. Generate data of a different kind instead of
+regenerating the same batch.

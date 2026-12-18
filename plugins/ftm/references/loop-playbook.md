@@ -70,6 +70,14 @@ run it halves the batch (or, at batch 1, `seq_len`, min 512) and retries up to t
 never exceeds the longest training row (rounded up to 256). Only override these when
 feedback.md shows a problem the automatic fitting did not fix.
 
+## After a rejected round
+
+The champion is unchanged, so the next round is again ONE change against the champion. If the
+rejected change was data, its synthetic rows are left out of later builds automatically
+(`rejected_round` in `data_manifest.json`), and the engine's suggestion moves to a training change.
+Do not regenerate the same kind of rows; if you choose data again, target different input
+categories or ask the user for real examples.
+
 ## When to stop or rethink
 
 - **Plateau**: 3 rejections in a row pause the loop. Do not keep tweaking hyperparameters. Ask the

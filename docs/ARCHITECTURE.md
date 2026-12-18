@@ -255,6 +255,13 @@ train (GPU UUIDs and an empty value are left alone). Export needs no pin (the me
   single words for 1-2 words; near = Jaccard ≥ `NEAR_GOLDEN_JACCARD` (0.6), and the same bag of
   words in any order counts as 1.0. The dedup key above is unchanged, so frozen golden manifests
   keep their keys.
+* Rejected data stays out: synthetic rows whose `meta.round` is a round whose `decision.json` says
+  rejected are left out of every later build (`dropped_reason: "rejected_round"`; `data.rejected_rounds`).
+  That data was the rejected change, so keeping it would turn the next round into champion +
+  rejected data + new change. Real and feedback rows are never left out; nothing is deleted. Right
+  after a rejected data round, `decide.suggest_next_change` skips the targeted-data rules so the
+  next suggestion is a training change on the champion's data (or, failing that, data of a
+  different kind).
 * Golden selection (`freeze-golden`): target `defaults.GOLDEN_SIZE` (40), take up to 70% from real
   rows (stratified by file), fill with synthetic; never feedback rows. Frozen rows are removed from
   the training pool permanently.
