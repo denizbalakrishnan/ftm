@@ -17,7 +17,11 @@ Read the sections in this order and write down one line each:
 1. **Outcome**: accepted or rejected, and by which accept rule (checks, win rate / score, speed,
    veto). A rejection by the speed rule is a hardware/quant problem, not a data problem.
 2. **Acceptance criteria table**: which criteria are unmet and how far from the threshold.
-3. **Failing checks** (clustered): the biggest cluster is usually the cheapest win.
+3. **Failing checks** (clustered): the biggest cluster is usually the cheapest win. Its `shape` line
+   says how it fails: more values than the reference means the model invents or over-extracts
+   (train on inputs with look-alikes that must be left out), fewer means it misses entries (train on
+   inputs with many, buried entries), as many means wrong values. Data aimed at the wrong shape
+   does not help: owner-name rows did not fix over-extraction.
 4. **Lowest rubric axes** with judge evidence: what kind of mistake, not which item.
 5. **User ratings and comments**, and **MCP usage ratings**: the strongest signal. One clear user
    complaint beats a 0.02 metric difference.

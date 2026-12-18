@@ -329,6 +329,54 @@ def test_feedback_groups_checks_failing_on_the_same_items(tmp_path):
     assert "training: none this round" in text
 
 
+def _fm(got, want):
+    return f"items[].owner: overlap 0.50 < 0.8 ({got} values vs {want} in reference)"
+
+
+def test_failure_shapes_classify_field_match_failures():
+    outs = [{"checks": {"owners": False}, "check_details": {"owners": _fm(4, 3)}},
+            {"checks": {"owners": False}, "check_details": {"owners": _fm(3, 2)}},
+            {"checks": {"owners": False}, "check_details": {"owners": _fm(1, 3)}},
+            {"checks": {"owners": False}, "check_details": {"owners": _fm(2, 2)}},
+            {"checks": {"owners": True}, "check_details": {"owners": _fm(9, 1)}},       # passed: not a failure
+            {"checks": {"json_valid": False}, "check_details": {"json_valid": "no JSON"}},  # no counts
+            "junk"]
+    assert D.failure_shapes(outs) == {"owners": {"extra": 2, "missing": 1, "wrong": 1}}
+    assert D.dominant_shape({"extra": 2, "missing": 1, "wrong": 1}) == ("extra", 2, 4)
+    assert D.dominant_shape({"extra": 1, "missing": 1, "wrong": 1}) is None  # no shape is half
+    assert D.dominant_shape({}) is None and D.failure_shapes(None) == {}
+
+
+def test_suggest_targets_how_the_worst_check_fails():
+    m = {**M, "by_check": {"owners": 0.5, "json_valid": 1.0}}
+    s = D.suggest_next_change(m, CM, TEL, [], STATS, check_shapes={"owners": {"extra": 15, "missing": 3, "wrong": 2}})
+    assert s["change"] == "targeted_data:check:owners:extra"
+    assert "look-alikes that do not" in s["hypothesis"] and "15 of 20" in s["rationale"]
+    s = D.suggest_next_change(m, CM, TEL, [], STATS, check_shapes={"owners": {"extra": 1, "missing": 5, "wrong": 0}})
+    assert s["change"] == "targeted_data:check:owners:missing" and "list all of them" in s["hypothesis"]
+    # no counts (or no dominant shape): the generic suggestion as before
+    assert D.suggest_next_change(m, CM, TEL, [], STATS)["change"] == "targeted_data:check:owners"
+    # right after a rejected data round the check-targeted data is not suggested again, whatever its shape (the
+    # fallback asks for data of a different kind)
+    hist = [{"round": 2, "changes": {}, "accepted": False}]
+    s = D.suggest_next_change(m, CM, TEL, hist, STATS, check_shapes={"owners": {"extra": 9, "missing": 0, "wrong": 0}})
+    assert not s["change"].startswith("targeted_data:check")
+
+
+def test_feedback_shows_the_shape_of_count_failures(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated")
+    _pool(pp)
+    rows = [out_row(i, passed=(True, False), details={"starts_ok": _fm(4, 3)}) if i < 3 else out_row(i)
+            for i in range(8)]
+    rows[0]["check_details"]["starts_ok"] = _fm(1, 3)
+    write_outputs(pp, 0, rows)
+    write_jsonl(pp.round_dir(0) / "ratings.jsonl", [])
+    _decide(paths, pp, 0, FakeOllama())
+    text = (pp.round_dir(0) / "feedback.md").read_text(encoding="utf-8")
+    assert ("shape of the 3 `starts_ok` failures: 2 list more values than the reference (invented or "
+            "over-extracted entries), 1 fewer (missed entries), 0 as many but wrong values") in text
+
+
 # ---- review fixes ----------------------------------------------------------------------------
 
 def test_data_stats_pool_excludes_golden_rows_kept_in_data_files(tmp_path):

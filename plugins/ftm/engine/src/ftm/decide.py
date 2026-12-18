@@ -195,9 +195,53 @@ def _loss_signals(curve: Any) -> dict[str, Any]:
     return {"underfit": drop >= defaults.SUGGEST_UNDERFIT_DROP, "unstable": unstable, "tail_drop": round(drop, 3)}
 
 
+_COUNTS_RE = re.compile(r"\((\d+) values vs (\d+) in reference\)")
+# failure shape -> (what the outputs do wrong, which rows teach the fix); paths differ per task, so the wording
+# speaks of entries/values, not of a particular field
+SHAPE_ADVICE = {
+    "extra": ("list more entries than the reference: they invent or over-extract",
+              "rows whose inputs mix entries that belong in the answer with look-alikes that do not (ideas, "
+              "tentative, declined or already-done items, names of tools or projects), with answers that list only "
+              "the real ones"),
+    "missing": ("list fewer entries than the reference: they miss some",
+                "rows with many entries, including short, buried or indirectly phrased ones, with answers that list "
+                "all of them"),
+    "wrong": ("have as many entries as the reference but wrong values",
+              "rows where the right value is hard to read (indirect phrasing, nicknames, first person, several "
+              "candidates), with answers that pick it correctly"),
+}
+
+
+def failure_shapes(outputs: Any) -> dict[str, dict[str, int]]:
+    """Per failed check whose reason carries value counts (field_match): how many failures list more values than
+    the reference ("extra"), fewer ("missing"), or as many but different ones ("wrong")."""
+    shapes: dict[str, dict[str, int]] = {}
+    for o in outputs or []:
+        if not isinstance(o, dict):
+            continue
+        details = o.get("check_details") or {}
+        for name, ok in (o.get("checks") or {}).items():
+            m = None if ok else _COUNTS_RE.search(str(details.get(name) or ""))
+            if m:
+                got, want = int(m.group(1)), int(m.group(2))
+                kind = "extra" if got > want else "missing" if got < want else "wrong"
+                shapes.setdefault(name, {"extra": 0, "missing": 0, "wrong": 0})[kind] += 1
+    return shapes
+
+
+def dominant_shape(counts: dict[str, int] | None) -> tuple[str, int, int] | None:
+    """(shape, its count, all classified failures) when one shape is at least half of them, else None."""
+    total = sum((counts or {}).values())
+    if not total:
+        return None
+    kind, n = max(counts.items(), key=lambda kv: (kv[1], kv[0]))
+    return (kind, n, total) if 2 * n >= total else None
+
+
 def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any] | None,
                         telemetry: dict[str, Any] | None, plan_history: list[dict[str, Any]],
-                        data_stats: dict[str, Any]) -> dict[str, Any]:
+                        data_stats: dict[str, Any], check_shapes: dict[str, dict[str, int]] | None = None,
+                        ) -> dict[str, Any]:
     """Exactly ONE primary change for the next round, by deterministic rules (first match wins).
 
     Inputs: this round's metrics; the champion's metrics before this decision (None for the
@@ -216,7 +260,9 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
       4. add_real_data     synthetic golden items score > real ones by > SYNTH_REAL_GAP_WARN:
                            synthetic data is off-distribution; add real / real-like rows.
       5. first_finetune    round 0 (no telemetry): train with defaults; data emphasis = worst check.
-      6. targeted_data     worst check fails on >= SUGGEST_CHECK_FAIL_RATE of items.
+      6. targeted_data     worst check fails on >= SUGGEST_CHECK_FAIL_RATE of items; with value counts in
+                           its reasons (field_match) the data targets the dominant failure shape
+                           (targeted_data:check:<name>:extra|missing|wrong).
       7. epochs-1          worse than the champion and final loss < SUGGEST_OVERFIT_LOSS (overfit).
       8. lr*0.5            loss curve rose at the end / diverged.
       9. epochs+1          loss still fell >= SUGGEST_UNDERFIT_DROP over the last quarter.
@@ -283,10 +329,20 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
                        "This was the baseline round; the first change is training itself." + focus)
         if worst_fails:
             n_rows = max(20, pool // 10)
-            r = out(f"targeted_data:check:{worst[0]}", {},
-                       f"Adding ~{n_rows} rows whose answers satisfy the {worst[0]} check raises its pass rate from "
-                       f"{_pct(worst[1])} to at least {_pct(min(1.0, (worst[1] or 0) + 0.15))}.",
-                       f"`{worst[0]}` is the most-failed check ({_pct(1 - worst[1])} of items fail).")
+            target = f"{_pct(worst[1])} to at least {_pct(min(1.0, (worst[1] or 0) + 0.15))}"
+            shape = dominant_shape((check_shapes or {}).get(worst[0]))
+            if shape:  # say HOW it fails, so the data targets the cause (and differs from other shapes' data)
+                kind, n, total = shape
+                does, rows = SHAPE_ADVICE[kind]
+                r = out(f"targeted_data:check:{worst[0]}:{kind}", {},
+                        f"Adding ~{n_rows} {rows} raises the {worst[0]} pass rate from {target}.",
+                        f"`{worst[0]}` is the most-failed check ({_pct(1 - worst[1])} of items fail); {n} of {total} "
+                        f"of its failures {does}.")
+            else:
+                r = out(f"targeted_data:check:{worst[0]}", {},
+                        f"Adding ~{n_rows} rows whose answers satisfy the {worst[0]} check raises its pass rate from "
+                        f"{target}.",
+                        f"`{worst[0]}` is the most-failed check ({_pct(1 - worst[1])} of items fail).")
             if r:
                 return r
         epochs = int(cfg.get("epochs") or defaults.EPOCHS)
@@ -436,6 +492,7 @@ def render_feedback(ctx: dict[str, Any]) -> str:
     m, cm, spec = ctx["metrics"], ctx.get("champion_metrics"), ctx["spec"]
     fb: set[tuple[str, ...]] = ctx["forbidden"]
     items, outputs, judgments = ctx["items"], ctx["outputs"], ctx["judgments"]
+    shapes = failure_shapes(outputs.values())
     r = ctx["round"]
     L: list[str] = [f"# Round {r} feedback: {ctx['project']}", ""]
 
@@ -498,6 +555,12 @@ def render_feedback(ctx: dict[str, Any]) -> str:
             for why in {details.get(n) for n in names if details.get(n)}:
                 key = safe_snippet(why, fb)
                 reasons[key] = reasons.get(key, 0) + 1
+        for name in names:
+            counts = shapes.get(name)
+            if counts and sum(counts.values()):
+                L.append(f"  - shape of the {sum(counts.values())} `{name}` failures: {counts['extra']} list more "
+                         f"values than the reference (invented or over-extracted entries), {counts['missing']} "
+                         f"fewer (missed entries), {counts['wrong']} as many but wrong values")
         for why, n in sorted(reasons.items(), key=lambda kv: -kv[1])[:defaults.FEEDBACK_MAX_EXAMPLES]:
             L.append(f"  - reason ({n}x): {why}")
         for it in failed[:defaults.FEEDBACK_MAX_EXAMPLES]:
@@ -700,7 +763,8 @@ def decide(paths: Paths, pp: ProjectPaths, project: Project, spec: Any, round: i
         telemetry = {}
     history = plan_history(pp, round, accepted)
     stats = gather_data_stats(pp, usage_rows)
-    suggestion = suggest_next_change(metrics, champion_metrics, telemetry, history, stats)
+    suggestion = suggest_next_change(metrics, champion_metrics, telemetry, history, stats,
+                                     check_shapes=failure_shapes(data["outputs"]))
     plan = read_json(rd / "plan.json", default={}) or {}
     hypothesis = plan.get("hypothesis") or ("baseline: untuned base model" if round == 0 else "")
 

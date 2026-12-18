@@ -376,11 +376,14 @@ for the next round before a step would cut into the 3 GB reserve.
 ## 12. feedback.md (drives the next round)
 
 Sections: Outcome · Acceptance criteria table · Failing checks clustered by check name (counts and
-short paraphrased descriptions, never verbatim golden inputs) · Lowest rubric axes with judge
+short paraphrased descriptions, never verbatim golden inputs; for value-count checks such as
+`field_match`, the failure shape: more values than the reference = invented/over-extracted entries,
+fewer = missed entries, as many = wrong values) · Lowest rubric axes with judge
 evidence · User ratings and comments · MCP usage ratings since the last round · Per-source quality
 (real vs synthetic; a gap > 0.15 means the synthetic data is off-distribution) · Hardware (peak
 VRAM %, tokens/s, chosen quant, OOM retries) · **Suggested next change**: rule-based, exactly one
-primary change (targeted data for the worst cluster | epochs ± 1 | learning rate × 0.5 | rank up |
+primary change (targeted data for the worst cluster, aimed at its dominant failure
+shape when one shape is at least half of its failures | epochs ± 1 | learning rate × 0.5 | rank up |
 batch/seq per §9 | add real/feedback rows) with a hypothesis sentence to pass to `ftm plan`.
 
 ## 13. CLI envelope
