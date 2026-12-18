@@ -100,7 +100,12 @@ SPOT_CHECK_K = 5
 # ---- loop -------------------------------------------------------------------
 WIN_RATE_ACCEPT = 0.55
 SCORE_MARGIN = 0.03
-CHECK_PASS_TOLERANCE = 0.02
+CHECK_PASS_TOLERANCE = 0.02  # the smallest check-pass drop the accept rule always allows
+# ... widened to CHECK_NOISE_Z x the sampling-noise standard error of the rate difference, estimated
+# from how often a model passes an item on one sampled answer and fails it on another
+# (scoring.check_noise): a drop that seed noise explains is no regression. Real differences between
+# the models never widen it. Measured: one unchanged model scored 25-28/40 on a check across 5 seeds.
+CHECK_NOISE_Z = 1.64  # one-sided 95%
 PLATEAU_ROUNDS = 3
 MAX_ROUNDS_HARD_CAP = 30
 SYNTH_REAL_GAP_WARN = 0.15
@@ -129,6 +134,12 @@ MCP_ASK_TIMEOUT_S = 300.0  # one `ask` generation incl. a cold model load on a s
 FIELD_MATCH_MIN_RATIO = 0.8  # field_match default: multiset overlap / max(len) vs reference
 EVAL_ITEM_TIMEOUT_S = 300.0  # per golden item Ollama chat timeout (includes model load on item 1)
 EVAL_TIMEOUT_RETRIES = 1  # retry a timed-out item this many times, then record it as failed
+# Answers per golden item when sampling (temperature > 0): seeds SEED, SEED+1, ... Checks are scored
+# as the pass fraction over the samples, so one unlucky draw does not decide a round. The first
+# sample (seed SEED) is the item's `output`: the one judges, feedback and spot-checks see.
+EVAL_SAMPLES = 3
+EVAL_SAMPLES_MAX = 10
+EVAL_SAMPLE_TIMEOUT_MAX_SHARE = 0.25  # this share of extra answers timing out, or more, fails the eval (retryable)
 
 # ---- judging / rating / decide (G) ---------------------------------------------
 SPOT_CHECK_LOWEST = 2  # spot-check picks: lowest judge quality ...

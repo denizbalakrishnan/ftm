@@ -216,6 +216,55 @@ def test_summarize():
     assert s["errors"] == 1 and s["mean_latency_s"] == 2.0
     empty = summarize([], [])
     assert empty["n"] == 0 and empty["tokens_per_sec"] is None and empty["check_pass_rate"] == 0.0
+    assert s["eval_samples"] == 1 and empty["eval_samples"] == 1
+
+
+def test_eval_samples():
+    assert evaluate.eval_samples(SPEC) == defaults.EVAL_SAMPLES
+    assert evaluate.eval_samples(SPEC, 5) == 5
+    assert evaluate.eval_samples(SPEC, 0) == 1 and evaluate.eval_samples(SPEC, 999) == defaults.EVAL_SAMPLES_MAX
+    greedy = {**SPEC, "generation": {**SPEC["generation"], "temperature": 0}}
+    assert evaluate.eval_samples(greedy, 5) == 1  # identical answers: sampling again measures nothing
+
+
+def test_evaluate_items_samples_keep_first_answer_and_average_checks():
+    """The row's output/checks stay the seed-SEED answer (judges see it); rates use every answer."""
+    items = [rec(1, "Ana")]
+    client = FakeClient([ok("Ana"), ok("Zed"), "garbage"])  # pass, owner wrong, invalid JSON
+    rows = evaluate_items(SPEC, items, "m", client, samples=3)
+    r = rows[0]
+    assert [c["options"]["seed"] for c in client.calls] == [defaults.SEED, defaults.SEED + 1, defaults.SEED + 2]
+    assert r["output"] == ok("Ana") and r["check_pass"] is True and r["n_samples"] == 3
+    assert [s["seed"] for s in r["samples"]] == [defaults.SEED + 1, defaults.SEED + 2]
+    assert r["samples"][1]["output"] == "garbage" and r["samples"][1]["check_pass"] is False
+    assert r["check_pass_frac"] == pytest.approx(0.3333)
+    assert r["checks_frac"]["json_valid"] == pytest.approx(0.6667)
+    assert r["checks_frac"]["field_match"] == pytest.approx(0.3333)
+    s = summarize(rows, ["json_valid", "json_schema", "field_match"])
+    assert s["eval_samples"] == 3 and s["check_pass_rate"] == pytest.approx(0.3333)
+    assert s["by_check"]["json_valid"] == pytest.approx(0.6667)
+    assert s["by_source"]["real"]["check_pass_rate"] == pytest.approx(0.3333)
+
+
+def test_evaluate_items_sample_timeout_counts_as_fail():
+    """A timed-out extra answer is the empty output it is: a fail in the fraction, with its error kept."""
+    client = FakeClient([ok("Ana"), httpx.ReadTimeout("slow"), httpx.ReadTimeout("slow"), ok("Ana")]
+                        + [ok("Ana")] * 9)  # 3 more items, all answered: 1 of 8 extra answers timed out
+    rows = evaluate_items(SPEC, [rec(1, "Ana")] * 4, "m", client, samples=3, retries=1)
+    r = rows[0]
+    assert "error" not in r and r["samples"][0]["error"].startswith("timeout")
+    assert r["check_pass_frac"] == pytest.approx(0.6667) and r["n_samples"] == 3
+    assert "check_details" in r["samples"][1]
+    assert summarize(rows, ["json_valid"])["sample_errors"] == 1
+
+
+def test_evaluate_items_fails_when_many_extra_answers_time_out():
+    """Timed-out answers grade as fails; past EVAL_SAMPLE_TIMEOUT_MAX_SHARE the rates would measure the GPU."""
+    slow = [httpx.ReadTimeout("slow")] * 2
+    client = FakeClient([ok("Ana")] + slow + slow + [ok("Bo")] + [ok("Bo")] * 2)
+    with pytest.raises(FtmError) as e:
+        evaluate_items(SPEC, [rec(1, "Ana"), rec(2, "Bo")], "m", client, samples=3, retries=1)
+    assert e.value.code == "EVAL_TIMEOUT" and e.value.retryable and "2 of 4 extra" in e.value.message
 
 
 # ---- run (I/O) --------------------------------------------------------------------------------
@@ -240,7 +289,7 @@ def test_run_writes_outputs_and_summary(project):
     write_json(pp.round_dir(1) / "export.json", {"ollama_model": "ftm-notes2json:r001", "chosen_quant": "Q8_0"})
     client = FakeClient([ok("Ana"), ok("Bo"), "garbage"])
     ctx = JobContext(None)
-    result = evaluate.run(ctx, paths, pp, 1, {}, client=client)
+    result = evaluate.run(ctx, paths, pp, 1, {"samples": 1}, client=client)
     out = read_jsonl(pp.round_dir(1) / "eval" / "outputs.jsonl")
     summary = read_json(pp.round_dir(1) / "eval" / "summary.json")
     assert [r["id"] for r in out] == ["g-1", "g-2", "g-3"]
@@ -257,8 +306,20 @@ def test_run_limit_and_timeout_args(project):
     paths, pp = project
     write_json(pp.round_dir(2) / "export.json", {"ollama_model": "m"})
     client = FakeClient([ok("Ana")])
-    result = evaluate.run(None, paths, pp, 2, {"limit": 1, "timeout": 7}, client=client)
+    result = evaluate.run(None, paths, pp, 2, {"limit": 1, "timeout": 7, "samples": 1}, client=client)
     assert result["n"] == 1 and client.calls[0]["timeout"] == 7.0
+
+
+def test_run_samples_each_item_by_default(project):
+    """Without `samples` a sampling spec gets EVAL_SAMPLES answers per item, seeds SEED, SEED+1, ..."""
+    paths, pp = project
+    write_json(pp.round_dir(1) / "export.json", {"ollama_model": "m"})
+    k = defaults.EVAL_SAMPLES
+    client = FakeClient([ok("Ana")] * k + [ok("Bo")] * k + ["garbage"] * k)
+    evaluate.run(None, paths, pp, 1, {}, client=client)
+    summary = read_json(pp.round_dir(1) / "eval" / "summary.json")
+    assert summary["eval_samples"] == k and len(client.calls) == 3 * k
+    assert [c["options"]["seed"] for c in client.calls[:k]] == [defaults.SEED + j for j in range(k)]
 
 
 def test_run_requires_export(project):

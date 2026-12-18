@@ -225,8 +225,8 @@ train (GPU UUIDs and an empty value are left alone). Export needs no pin (the me
 | `adapter/` | worker | PEFT adapter |
 | `telemetry.json` | worker | `{"peak_vram_mb", "vram_total_mb", "train_seconds", "steps", "final_loss", "loss_curve": [[step, loss]], "oom_retries", "precision", "seq_len", "batch_size", "grad_accum", "lora_r", "device", "gpu_index", "os", "vram_free_mb", "max_row_tokens", "gradient_checkpointing"}` (`gpu_index`: the pinned nvidia-smi index, null off CUDA; `vram_free_mb`: free VRAM when the run started, CUDA only; `max_row_tokens`: longest row trained, at most `seq_len`; rounds recorded before these fields get `max_row_tokens` from their `train_config.json` data stats) |
 | `export.json` | worker | `{"gguf_bf16_bytes", "candidates": [{"quant","bytes","tokens_per_sec","fully_on_gpu","size_vram"}], "chosen_quant", "ollama_model", "llama_cpp_tag", "met_target", "tokens_per_sec", "fully_on_gpu", "warnings", "created", ...}`; a re-export (§13) keeps the round's `candidates`, `met_target`, `min_tokens_per_sec`, `require_gpu`, `tokens_per_sec`, `fully_on_gpu`, `created` and adds `"reexported": iso, "reexport_bench": {"tokens_per_sec","fully_on_gpu","error"}` |
-| `eval/outputs.jsonl` | eval worker | `{"id","source","input","reference","output","checks": {"<name>": bool},"check_pass": bool,"check_score": 0-1,"latency_s","tokens_per_sec"}`; `input` is the user text for single-turn items and, for multi-turn items, the whole prior conversation as role-tagged messages (including the record's own system message, not the injected spec prompt) |
-| `eval/summary.json` | eval worker | `{"n","check_pass_rate","mean_check_score","tokens_per_sec","by_check": {...}}` |
+| `eval/outputs.jsonl` | eval worker | `{"id","source","input","reference","output","checks": {"<name>": bool},"check_pass": bool,"check_score": 0-1,"latency_s","tokens_per_sec"}`; `input` is the user text for single-turn items and, for multi-turn items, the whole prior conversation as role-tagged messages (including the record's own system message, not the injected spec prompt). When sampling (temperature > 0) each item is answered `defaults.EVAL_SAMPLES` (3) times with seeds `SEED`, `SEED+1`, ... (`ftm eval --samples N` overrides; greedy decoding always uses 1): `output`/`checks`/`check_pass` stay the seed-`SEED` answer, the one judges, feedback and spot-checks see; the extra answers go to `samples` (with their own checks and `check_details`) and `check_pass_frac`, `checks_frac`, `check_score_mean`, `n_samples` average over all of them. A timed-out answer counts as the failed empty output it is; `summary.sample_errors` counts them, decide warns about them, and when ≥ 25% of the extra answers time out the eval fails (`EVAL_TIMEOUT`, retryable) rather than report rates that measure a busy GPU |
+| `eval/summary.json` | eval worker | `{"n","eval_samples","check_pass_rate","mean_check_score","tokens_per_sec","by_check": {...}}`; rates average each item's pass fraction over its answers |
 | `judge/packet-K.jsonl` | `ftm judge packet` | items for judge K (§10) |
 | `judge/key.json` | `ftm judge packet` | A/B mapping per item (judges are never given this path) |
 | `judge/judgments.jsonl` | `ftm judge record` | normalised judge results (§10) |
@@ -356,12 +356,25 @@ when the spec has checks, else `item_quality`.
 
 `metrics.json`: `{"round", "n", "check_pass_rate", "quality", "score", "by_source": {...},
 "by_rubric": {...}, "by_check": {...}, "by_criterion": {"AC-001": {"value", "threshold", "met"}},
-"win_rate", "tokens_per_sec", "chosen_quant", "peak_vram_mb", "judge_user_agreement"}`.
+"win_rate", "tokens_per_sec", "chosen_quant", "peak_vram_mb", "judge_user_agreement",
+"eval_samples", "check_noise"}` (`check_noise` only against a champion with sampled answers on at
+least one side). Check rates average each item's pass fraction over its eval answers.
 `win_rate = (wins + 0.5·ties) / n` over pairwise judgments; a user rating of a candidate item
 that is ≥ 4 / ≤ 2 overrides the judge's preference for that item to win / loss.
 
 Accept a candidate when all hold (round 0 is always accepted):
-1. `check_pass_rate ≥ champion.check_pass_rate − 0.02`
+1. `check_pass_rate ≥ champion.check_pass_rate − margin`, with `margin = max(0.02, 1.64 · SE)` and
+   SE the sampling-noise standard error of the difference of the two rates
+   (`metrics.check_noise = {"n", "se", "margin", "answers": {"candidate", "champion"}}`). Seed noise
+   shows inside an item, as the same model passing one sampled answer and failing another: per item
+   with K ≥ 2 answers and pass fraction p, the per-answer variance is p(1−p)K/(K−1), and the item's
+   rate varies by that / K. A side answered once borrows the other side's per-item variance (equal
+   if the models do not differ). Items the two models pass or fail differently on every answer are
+   real change and add nothing, so churn never buys slack. With one answer per item on both sides
+   there is no estimate and the margin is the flat 0.02: right for greedy decoding (no sampling
+   noise), conservative for `--samples 1` at temperature > 0 (the noise is there, just unmeasured). Why: one
+   unchanged model scored 25–28/40 on the demo's owners check across five seeds, so a flat 0.02
+   (less than one item of 40) decided rounds on sampling luck.
 2. `win_rate ≥ 0.55`, or (no pairwise data) `score ≥ champion.score + 0.03`
 3. `tokens_per_sec ≥ spec.targets.min_tokens_per_sec`
 4. the user did not veto the round (`ftm rate record --veto`)

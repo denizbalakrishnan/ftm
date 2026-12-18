@@ -72,6 +72,15 @@ def generation_options(spec: Any) -> dict[str, Any]:
             "num_ctx": gen["num_ctx"], "seed": defaults.SEED, "top_p": gen["top_p"], "top_k": gen["top_k"]}
 
 
+def eval_samples(spec: Any, requested: int | None = None) -> int:
+    """Answers per golden item: 1 for greedy decoding (every sample would be identical), else
+    `requested` or defaults.EVAL_SAMPLES, clamped to 1..EVAL_SAMPLES_MAX."""
+    if float(generation_options(spec)["temperature"]) <= 0:
+        return 1
+    n = defaults.EVAL_SAMPLES if requested is None else int(requested)
+    return max(1, min(n, defaults.EVAL_SAMPLES_MAX))
+
+
 def _classify(exc: BaseException) -> str:
     """'down' | 'timeout' | 'other' for an exception raised by the Ollama client."""
     if isinstance(exc, FtmError):
@@ -100,12 +109,41 @@ def _ollama_down(model: str, exc: BaseException) -> FtmError:
                          f"{defaults.OLLAMA_URL}), then retry the eval.", retryable=True)
 
 
+def _generate(client: Any, model: str, messages: list[dict[str, str]], options: dict[str, Any],
+              timeout: float, retries: int, rid: str) -> tuple[dict[str, Any], str | None, float]:
+    """One chat call with timeout retries: (response or {}, error or None, latency_s)."""
+    response, error, latency = None, None, 0.0
+    for attempt in range(retries + 1):
+        t0 = time.monotonic()
+        try:
+            response = client.chat(model=model, messages=messages, options=options, timeout=timeout)
+            latency = time.monotonic() - t0
+            break
+        except Exception as exc:  # noqa: BLE001 - classified below, others re-raised
+            latency = time.monotonic() - t0
+            kind = _classify(exc)
+            if kind == "down":
+                raise _ollama_down(model, exc) from exc
+            if kind != "timeout":
+                raise
+            error = f"timeout after {timeout:.0f}s (attempt {attempt + 1}/{retries + 1})"
+            log(f"eval {rid}: {error}")
+    return response or {}, (None if response else error), latency
+
+
 def evaluate_items(spec: Any, items: list[dict[str, Any]], model: str, client: Any,
                    progress: Progress | None = None, timeout: float = defaults.EVAL_ITEM_TIMEOUT_S,
-                   retries: int = defaults.EVAL_TIMEOUT_RETRIES) -> list[dict[str, Any]]:
-    """Generate + grade every golden item. Returns outputs.jsonl rows (§7, plus extras)."""
+                   retries: int = defaults.EVAL_TIMEOUT_RETRIES, samples: int = 1) -> list[dict[str, Any]]:
+    """Generate + grade every golden item. Returns outputs.jsonl rows (§7, plus extras).
+
+    With `samples` > 1 each item is answered again with seeds SEED+1 .. SEED+samples-1. The row's
+    `output`/`checks`/`check_pass` stay the first (seed SEED) answer's; the extra answers go to
+    `samples`, and `check_pass_frac`, `checks_frac`, `check_score_mean` average over every answer
+    (a timed-out answer counts as the empty output it is). Timing fields describe the first answer.
+    """
     resolved_checks(spec)  # fail fast on a bad checks: list before spending GPU time
     options = generation_options(spec)
+    samples = max(1, int(samples))
     system_prompt = _sget(spec, "system_prompt", "") or None
     rows: list[dict[str, Any]] = []
     total = len(items)
@@ -114,23 +152,7 @@ def evaluate_items(spec: Any, items: list[dict[str, Any]], model: str, client: A
         rid = record.get("id", f"item-{i}")
         if progress:
             progress(i - 1, total, f"generating {i}/{total} ({rid})")
-        response, error, latency = None, None, 0.0
-        for attempt in range(retries + 1):
-            t0 = time.monotonic()
-            try:
-                response = client.chat(model=model, messages=messages, options=options, timeout=timeout)
-                latency = time.monotonic() - t0
-                break
-            except Exception as exc:  # noqa: BLE001 - classified below, others re-raised
-                latency = time.monotonic() - t0
-                kind = _classify(exc)
-                if kind == "down":
-                    raise _ollama_down(model, exc) from exc
-                if kind != "timeout":
-                    raise
-                error = f"timeout after {timeout:.0f}s (attempt {attempt + 1}/{retries + 1})"
-                log(f"eval {rid}: {error}")
-        response = response or {}
+        response, error, latency = _generate(client, model, messages, options, timeout, retries, rid)
         output = strip_think(response.get("content", ""))
         graded = run_checks(spec, output, reference)
         row = {"id": rid, "source": record.get("source", "unknown"), "input": user_input,
@@ -141,14 +163,47 @@ def evaluate_items(spec: Any, items: list[dict[str, Any]], model: str, client: A
                "eval_count": int(response.get("eval_count") or 0)}
         if not response:
             row["error"] = error
+        if samples > 1:
+            # A timed-out answer grades as the empty output it is (a fail), as with one sample.
+            answered = [graded]
+            extra: list[dict[str, Any]] = []
+            for k in range(1, samples):
+                if progress:
+                    progress(i - 1, total, f"generating {i}/{total} ({rid}), sample {k + 1}/{samples}")
+                opts = {**options, "seed": int(options["seed"]) + k}
+                resp_k, err_k, _ = _generate(client, model, messages, opts, timeout, retries, rid)
+                out_k = strip_think(resp_k.get("content", ""))
+                g = run_checks(spec, out_k, reference)
+                extra.append({"seed": opts["seed"], "output": out_k, "checks": g["checks"],
+                              "check_pass": g["check_pass"], "check_score": g["check_score"],
+                              "check_details": g["details"], **({"error": err_k} if not resp_k else {})})
+                answered.append(g)
+            row["samples"] = extra
+            row["n_samples"] = len(answered)
+            row["check_pass_frac"] = _rate([g["check_pass"] for g in answered])
+            row["checks_frac"] = {name: _rate([bool(g["checks"].get(name)) for g in answered])
+                                  for name in graded["checks"]}
+            row["check_score_mean"] = _mean([g["check_score"] for g in answered])
         rows.append(row)
         if progress:
             status = "error" if "error" in row else "pass" if row["check_pass"] else "fail"
+            if "check_pass_frac" in row:
+                status += f", {row['check_pass_frac']:.2f} of {row['n_samples']} answers pass"
+                timeouts = sum(1 for x in row["samples"] if "error" in x)
+                if timeouts:
+                    status += f", {timeouts} extra answer(s) timed out"
             progress(i, total, f"graded {i}/{total} ({rid}): {status}")
     if rows and all("error" in r for r in rows):
         raise FtmError("EVAL_TIMEOUT", f"Every golden item timed out on {model}",
                        hint="The model is too slow or the GPU is busy: check `ollama ps`, close other GPU "
                             "apps, or export a smaller quant; then retry the eval.", retryable=True)
+    extra = [x for r in rows for x in (r.get("samples") or [])]
+    timed_out = sum(1 for x in extra if "error" in x)
+    if extra and timed_out / len(extra) >= defaults.EVAL_SAMPLE_TIMEOUT_MAX_SHARE:
+        # Timed-out answers grade as fails: this many would make the check rates measure the GPU.
+        raise FtmError("EVAL_TIMEOUT", f"{timed_out} of {len(extra)} extra sampled answers timed out on {model}",
+                       hint="The GPU was likely busy during the eval: check `ollama ps`, close other GPU apps, "
+                            "then retry the eval (or `ftm eval --samples 1`).", retryable=True)
     return rows
 
 
@@ -174,22 +229,45 @@ def aggregate_tokens_per_sec(rows: list[dict[str, Any]]) -> float | None:
     return round(sum(speeds) / len(speeds), 2) if speeds else None
 
 
+def row_check_pass(row: dict[str, Any]) -> float:
+    """An outputs.jsonl row's check pass as a number: the pass fraction over its answers when it
+    was sampled more than once, else 1.0 / 0.0."""
+    frac = row.get("check_pass_frac")
+    return float(frac) if isinstance(frac, (int, float)) else (1.0 if row.get("check_pass") else 0.0)
+
+
+def row_check(row: dict[str, Any], name: str) -> float:
+    """One check's pass for a row, as `row_check_pass` does for all checks."""
+    frac = (row.get("checks_frac") or {}).get(name)
+    return float(frac) if isinstance(frac, (int, float)) else (1.0 if (row.get("checks") or {}).get(name) else 0.0)
+
+
+def _row_check_score(row: dict[str, Any]) -> float:
+    m = row.get("check_score_mean")
+    return float(m) if isinstance(m, (int, float)) else float(row.get("check_score") or 0.0)
+
+
 def summarize(rows: list[dict[str, Any]], check_names: list[str]) -> dict[str, Any]:
-    """eval/summary.json (§7): n, check_pass_rate, mean_check_score, tokens_per_sec, by_check, ..."""
+    """eval/summary.json (§7): n, check_pass_rate, mean_check_score, tokens_per_sec, by_check, ...
+
+    Rates average each item's pass fraction over its answers (`eval_samples` per item)."""
     by_source: dict[str, dict[str, Any]] = {}
     for source in sorted({r["source"] for r in rows}):
         sub = [r for r in rows if r["source"] == source]
-        by_source[source] = {"n": len(sub), "check_pass_rate": _rate([r["check_pass"] for r in sub]),
-                             "mean_check_score": _mean([r["check_score"] for r in sub])}
+        by_source[source] = {"n": len(sub), "check_pass_rate": _mean([row_check_pass(r) for r in sub]),
+                             "mean_check_score": _mean([_row_check_score(r) for r in sub])}
     return {
         "n": len(rows),
-        "check_pass_rate": _rate([r["check_pass"] for r in rows]),
-        "mean_check_score": _mean([r["check_score"] for r in rows]),
+        "eval_samples": max((int(r.get("n_samples") or 1) for r in rows), default=1),
+        "check_pass_rate": _mean([row_check_pass(r) for r in rows]),
+        "mean_check_score": _mean([_row_check_score(r) for r in rows]),
         "tokens_per_sec": aggregate_tokens_per_sec(rows),
-        "by_check": {name: _rate([r["checks"].get(name, False) for r in rows]) for name in check_names},
+        "by_check": {name: _mean([row_check(r, name) for r in rows]) for name in check_names},
         "by_source": by_source,
         "mean_latency_s": _mean([r["latency_s"] for r in rows]),
         "errors": sum(1 for r in rows if "error" in r),
+        # extra sampled answers that timed out: graded as fails, so they lower the rates above
+        "sample_errors": sum(1 for r in rows for x in (r.get("samples") or []) if "error" in x),
     }
 
 
@@ -237,7 +315,8 @@ def run(ctx: Any, paths: Paths, pp: ProjectPaths, round: int, args: dict[str, An
     client = client or _default_client()
     started = now_iso()
     rows = evaluate_items(spec, items, model, client, progress=_progress_fn(ctx),
-                          timeout=float(args.get("timeout") or defaults.EVAL_ITEM_TIMEOUT_S))
+                          timeout=float(args.get("timeout") or defaults.EVAL_ITEM_TIMEOUT_S),
+                          samples=eval_samples(spec, args.get("samples")))
     names = [name for name, _ in resolved_checks(spec)]
     summary = {"round": round, "model": model, **summarize(rows, names),
                "started": started, "ended": now_iso()}

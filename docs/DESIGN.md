@@ -79,7 +79,11 @@ The loop optimises numbers; the design keeps the numbers tied to what the user w
 - **One change per round with a written hypothesis**, so every result is attributable and the
   ledger reads like a lab notebook.
 - **Compare against the champion**, never the previous attempt; accept only on a blind pairwise
-  win rate ≥ 0.55 with no check regression (tolerance 0.02) and the speed target met.
+  win rate ≥ 0.55 with no check regression and the speed target met. "Regression" means a drop
+  larger than sampling noise: eval answers each golden item three times when sampling, and the
+  tolerance widens from 0.02 to 1.64 standard errors of the seed noise those answers show (how
+  often one model passes an item on one answer and fails it on another). Real differences between
+  the models never widen it.
 - **Blind, randomised judging**: per-item seeded A/B order, judges never see the key, judge
   instructions penalise length and leniency, and evidence is required for every score below 5.
 - **The user outranks the judge**: their rating overrides the judge's quality for that item and

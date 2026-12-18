@@ -100,6 +100,97 @@ def test_accept_then_prune_keeps_previous_champion(tmp_path):
     assert registry_load(paths)["projects"]["demo"]["round"] == 2
 
 
+def _sampled(rows, fracs):
+    """Give outputs rows 3 eval answers each with the given check-pass fractions."""
+    for r, f in zip(rows, fracs):
+        r.update({"n_samples": 3, "check_pass_frac": f, "samples": [{}, {}]})
+    return rows
+
+
+def test_decide_check_gate_widens_only_for_sampling_noise(tmp_path):
+    """Champion passes 19/20 on its one answer; the candidate (3 answers per item) passes 3 flaky items 2 of
+    3 times: 0.95 -> 0.90 is beyond the flat 0.02, but within the seed noise those answers show."""
+    paths, pp, _ = make_project(tmp_path, state="rated", n_golden=20)
+    _pool(pp)
+    client = FakeOllama({"ftm-demo:r000", "ftm-demo:r001"})
+    _round(pp, 0, n=20)
+    _decide(paths, pp, 0, client)
+    _round(pp, 1, n=20, cand_wins=True)
+    rows = [out_row(i, output=f"ok r1 {i}", passed=(True, i != 0)) for i in range(20)]
+    write_outputs(pp, 1, _sampled(rows, [0.6667 if i in (1, 2, 3) else (0.3333 if i == 0 else 1.0) for i in range(20)]))
+    summary = read_json(pp.round_dir(1) / "eval" / "summary.json")
+    write_json(pp.round_dir(1) / "eval" / "summary.json", {**summary, "eval_samples": 3})
+    rep, project = _decide(paths, pp, 1, client)
+    m = read_json(pp.round_dir(1) / "metrics.json")
+    assert m["check_pass_rate"] == pytest.approx(0.9167, abs=1e-3) and m["eval_samples"] == 3
+    noise = m["check_noise"]
+    assert noise["answers"] == {"candidate": 3, "champion": 1} and noise["margin"] > 0.95 - 0.9167
+    line = next(r for r in rep["reasons"] if "check_pass_rate" in r)
+    assert line.startswith("PASS") and "sampling-noise standard error, 3 vs 1 answers per item" in line
+    assert rep["accepted"] and project.champion_round == 1
+
+
+def test_decide_check_gate_stays_flat_without_sampling(tmp_path):
+    """One answer per item on both sides (greedy decoding, old rounds): no noise estimate, flat 0.02, so a
+    deterministic two-item regression fails however the judges vote."""
+    paths, pp, _ = make_project(tmp_path, state="rated", n_golden=20)
+    _pool(pp)
+    client = FakeOllama({"ftm-demo:r000", "ftm-demo:r001"})
+    _round(pp, 0, n=20)
+    _decide(paths, pp, 0, client)
+    _round(pp, 1, n=20, cand_wins=True)
+    write_outputs(pp, 1, [out_row(i, output=f"ok r1 {i}", passed=(True, i not in (0, 1, 2))) for i in range(20)])
+    rep, _ = _decide(paths, pp, 1, client)
+    assert "check_noise" not in read_json(pp.round_dir(1) / "metrics.json")
+    assert not rep["accepted"] and any(r.startswith("FAIL check_pass_rate") and "- 0.02)" in r for r in rep["reasons"])
+
+
+def test_decide_warns_about_timed_out_extra_answers(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated")
+    _pool(pp)
+    client = FakeOllama({"ftm-demo:r000"})
+    _round(pp, 0)
+    summary = read_json(pp.round_dir(0) / "eval" / "summary.json")
+    write_json(pp.round_dir(0) / "eval" / "summary.json", {**summary, "sample_errors": 2})
+    rep, _ = _decide(paths, pp, 0, client)
+    assert any("2 extra eval answer(s) timed out" in w for w in rep["warnings"])
+
+
+def test_feedback_failing_checks_note_the_rate_over_all_answers(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated", n_golden=10)
+    _pool(pp)
+    client = FakeOllama({"ftm-demo:r000"})
+    _round(pp, 0)
+    rows = [out_row(i, output=f"ok r0 {i}", passed=(True, i != 0)) for i in range(10)]
+    for i, r in enumerate(rows):  # starts_ok fails g000's first answer; max_chars fails only extra answers
+        r["checks_frac"] = {"starts_ok": 0.3333 if i == 0 else 1.0, "max_chars": 0.3333 if i in (1, 2, 3) else 1.0}
+    write_outputs(pp, 0, _sampled(rows, [0.3333] * 4 + [1.0] * 6))
+    summary = read_json(pp.round_dir(0) / "eval" / "summary.json")
+    write_json(pp.round_dir(0) / "eval" / "summary.json", {**summary, "eval_samples": 3})
+    _decide(paths, pp, 0, client)
+    fb = (pp.round_dir(0) / "feedback.md").read_text(encoding="utf-8")
+    assert "**starts_ok**: 1/10 items fail" in fb and "the pass rate is 93% for `starts_ok`" in fb
+    assert "**max_chars**: passes on every item's first answer but fails on some extra sampled answers" in fb
+    assert "the pass rate is 80% for `max_chars`" in fb
+
+
+def test_feedback_reports_extra_answer_failures_without_first_answer_failures(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated", n_golden=10)
+    _pool(pp)
+    client = FakeOllama({"ftm-demo:r000"})
+    _round(pp, 0)
+    rows = [out_row(i, output=f"ok r0 {i}") for i in range(10)]
+    for i, r in enumerate(rows):
+        r["checks_frac"] = {"starts_ok": 1.0, "max_chars": 0.6667 if i < 3 else 1.0}
+    write_outputs(pp, 0, _sampled(rows, [0.6667] * 3 + [1.0] * 7))
+    summary = read_json(pp.round_dir(0) / "eval" / "summary.json")
+    write_json(pp.round_dir(0) / "eval" / "summary.json", {**summary, "eval_samples": 3})
+    _decide(paths, pp, 0, client)
+    fb = (pp.round_dir(0) / "feedback.md").read_text(encoding="utf-8")
+    assert "No check fails on the first answer of any item." in fb and "No check failures." not in fb
+    assert "the pass rate is 90% for `max_chars`" in fb
+
+
 def test_reject_counts_prunes_candidate_and_pauses_on_plateau(tmp_path):
     paths, pp, _ = make_project(tmp_path, state="rated")
     _pool(pp)
@@ -282,7 +373,7 @@ def test_suggest_rule_priority():
     assert _s(champ=None, tel={})["change"] == "first_finetune"
     failing = {**M, "by_check": {"max_chars": 1.0, "json_valid": 0.6}}
     s = _s(failing)
-    assert s["change"] == "targeted_data:check:json_valid" and "40% of items fail" in s["rationale"]
+    assert s["change"] == "targeted_data:check:json_valid" and "40% of eval answers fail" in s["rationale"]
 
 
 def test_suggest_training_dynamics():

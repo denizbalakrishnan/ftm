@@ -386,7 +386,10 @@ def cmd_eval(args) -> Envelope:
     r = _round_arg(args, project)
     _check_round(project, r)
     project.require("exported", action="evaluate")
-    return _start(paths, project, pp, "eval", r, {})
+    samples = getattr(args, "samples", None)
+    if samples is not None and samples < 1:
+        raise FtmError("BAD_ARGS", "--samples must be at least 1.", hint="Omit --samples for the default.")
+    return _start(paths, project, pp, "eval", r, {} if samples is None else {"samples": int(samples)})
 
 
 def cmd_judge(args) -> Envelope:
@@ -794,6 +797,10 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "train":
             p.add_argument("--smoke", action="store_true")
             p.add_argument("--max-steps", type=int, default=None)
+        if name == "eval":
+            p.add_argument("--samples", type=int, default=None,
+                           help=f"answers per golden item when sampling (default {defaults.EVAL_SAMPLES}, "
+                                f"max {defaults.EVAL_SAMPLES_MAX}; always 1 at temperature 0)")
     p = add("judge", cmd_judge, "judge packets / record judgments")
     p.add_argument("action", choices=["packet", "record"])
     p.add_argument("--round", type=int, default=None)

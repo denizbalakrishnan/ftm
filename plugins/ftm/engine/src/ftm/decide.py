@@ -35,6 +35,7 @@ from .scoring import (
     key_metrics,
     load_round_inputs,
     min_tokens_per_sec,
+    check_noise,
     read_metrics,
     rubric_axes,
     spec_get,
@@ -340,14 +341,14 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
                 whose = "the champion's " if on_champion else ""
                 r = out(f"targeted_data:check:{worst[0]}:{kind}", {},
                         f"Adding ~{n_rows} {rows} raises the {worst[0]} pass rate from {target}.",
-                        f"`{worst[0]}` is {whose}most-failed check ({_pct(1 - worst[1])} of items fail); {n} of "
+                        f"`{worst[0]}` is {whose}most-failed check ({_pct(1 - worst[1])} of eval answers fail); {n} of "
                         f"{total} of its failures {does}.")
             else:
                 r = out(f"targeted_data:check:{worst[0]}", {},
                         f"Adding ~{n_rows} rows whose answers satisfy the {worst[0]} check raises its pass rate from "
                         f"{target}.",
                         f"`{worst[0]}` is {'the champion' + chr(39) + 's ' if on_champion else ''}most-failed check "
-                        f"({_pct(1 - worst[1])} of items fail).")
+                        f"({_pct(1 - worst[1])} of eval answers fail).")
             if r:
                 return r
         epochs = int(cfg.get("epochs") or defaults.EPOCHS)
@@ -492,6 +493,18 @@ def _describe_check(check: dict[str, Any]) -> str:
     }.get(str(t), str(t))
 
 
+def _all_answers_note(m: dict[str, Any], names: list[str]) -> str:
+    """' Over all K answers per item the pass rate is ...' when eval sampled each item K > 1 times."""
+    k = int(m.get("eval_samples") or 1)
+    rates = [(n, (m.get("by_check") or {}).get(n)) for n in names]
+    rates = [(n, v) for n, v in rates if isinstance(v, (int, float))]
+    if k <= 1 or not rates:
+        return ""
+    return (f" Counts and examples are from each item's first answer; over all {k} answers per item the pass "
+            "rate is " + ", ".join(f"{v:.0%} for `{n}`" for n, v in rates)
+            + " (the rate acceptance criteria and the suggestion use).")
+
+
 def render_feedback(ctx: dict[str, Any]) -> str:
     """feedback.md text (§12) from the gathered context (pure)."""
     m, cm, spec = ctx["metrics"], ctx.get("champion_metrics"), ctx["spec"]
@@ -537,8 +550,16 @@ def render_feedback(ctx: dict[str, Any]) -> str:
         for name, ok in it["checks"].items():
             if not ok:
                 clusters.setdefault(name, []).append(it)
+    # checks that fail only on extra sampled answers: no first-answer examples, but they count in the rates
+    flaky = sorted(n for n, v in (m.get("by_check") or {}).items()
+                   if isinstance(v, (int, float)) and v < 1 and n not in clusters)
+    flaky = flaky if int(m.get("eval_samples") or 1) > 1 else []
     if not clusters:
-        L.append("No check failures." if any(it["checks"] for it in items) else "The spec has no deterministic checks.")
+        L.append("No check fails on the first answer of any item." if flaky else
+                 "No check failures." if any(it["checks"] for it in items) else "The spec has no deterministic checks.")
+    for name in flaky:
+        L.append(f"- **{name}**: passes on every item's first answer but fails on some extra sampled answers."
+                 + _all_answers_note(m, [name]))
     # checks failing on exactly the same items share a root cause: report them as one cluster
     groups: dict[tuple[str, ...], list[str]] = {}
     for name, failed in clusters.items():
@@ -553,7 +574,8 @@ def render_feedback(ctx: dict[str, Any]) -> str:
             descs.append(_describe_check(check) if check else "check failed")
         label = ", ".join(f"**{n}**" for n in names)
         together = " together" if len(names) > 1 else ""
-        L.append(f"- {label}: {len(ids)}/{len(items)} items fail{together} ({'; '.join(descs)}).")
+        L.append(f"- {label}: {len(ids)}/{len(items)} items fail{together} ({'; '.join(descs)})."
+                 + _all_answers_note(m, names))
         reasons: dict[str, int] = {}
         for it in failed:
             details = outputs.get(it["id"], {}).get("check_details") or {}
@@ -699,7 +721,6 @@ def decide(paths: Paths, pp: ProjectPaths, project: Project, spec: Any, round: i
     rd = pp.round_dir(round)
     data = load_round_inputs(pp, round)
     metrics = compute_metrics(pp, spec, round)
-    write_json(rd / "metrics.json", metrics)
     veto = bool((read_json(rd / "veto.json", default={}) or {}).get("veto"))
 
     champ_before = project.champion_round
@@ -708,6 +729,12 @@ def decide(paths: Paths, pp: ProjectPaths, project: Project, spec: Any, round: i
         champion_metrics = read_metrics(pp, champ_before)
         if champion_metrics is None:
             champion_metrics = compute_metrics(pp, spec, champ_before)
+        # How far check_pass_rate may drop before it is more than sampling noise (from the answers).
+        champ_outputs = read_jsonl(pp.round_dir(champ_before) / "eval" / "outputs.jsonl")
+        noise = check_noise(data["outputs"], [o for o in champ_outputs if isinstance(o, dict)])
+        if noise is not None:
+            metrics["check_noise"] = noise
+    write_json(rd / "metrics.json", metrics)
     if round == 0 or champ_before is None or champ_before == round:
         accepted = True
         reasons = ["PASS round 0 / first model: the baseline is always accepted as the starting champion"]
@@ -719,6 +746,10 @@ def decide(paths: Paths, pp: ProjectPaths, project: Project, spec: Any, round: i
     client = ollama_client or default_client()
     pruned: list[str] = []
     warnings: list[str] = []
+    timeouts = int((data.get("summary") or {}).get("sample_errors") or 0)
+    if timeouts:
+        warnings.append(f"{timeouts} extra eval answer(s) timed out and count as check failures: if the GPU "
+                        "was busy during the eval, the check rates are low")
     if accepted:
         try:
             client.copy(pp.ollama_model(round), pp.ollama_latest)
@@ -739,12 +770,14 @@ def decide(paths: Paths, pp: ProjectPaths, project: Project, spec: Any, round: i
         registry_update(paths, project.name, champion=pp.ollama_model(round), latest=pp.ollama_latest,
                         round=round, task=spec_get(spec, "task", ""), metrics=key_metrics(metrics))
         keep = {round, champ_before}
-        pruned, warnings = _prune(pp, client, [r for r in range(round) if r not in keep])
+        pruned, prune_warnings = _prune(pp, client, [r for r in range(round) if r not in keep])
+        warnings += prune_warnings
         project.champion_round = round
         project.consecutive_rejections = 0
     else:
         project.consecutive_rejections += 1
-        pruned, warnings = _prune(pp, client, [round])
+        pruned, prune_warnings = _prune(pp, client, [round])
+        warnings += prune_warnings
 
     pause: list[str] = []
     if not accepted and project.consecutive_rejections >= defaults.PLATEAU_ROUNDS:

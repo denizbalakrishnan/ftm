@@ -42,8 +42,10 @@ CUDA 13.2 PyTorch wheels (580+). Older Pascal cards (GTX 10xx) are not supported
 GPUs below compute capability 8.0 have no bf16 and no FlashAttention; ftm uses fp16 there, which
 works but is slower.
 
-Rough time per round on the smallest tier (GTX 1650, 300 rows, 2 epochs): training tens of
-minutes, export ~10 minutes, eval a few minutes. Bigger GPUs are proportionally faster.
+Rough time per round on the smallest tier (GTX 1650, 300-400 rows, 2 epochs): training about an
+hour, export ~10 minutes, eval ~5 minutes (each golden item is answered three times when sampling;
+`ftm eval --samples 1` makes it a third of that, at the cost of a noisier check rate). Bigger GPUs
+are proportionally faster.
 
 ## Doctor blockers and warnings
 

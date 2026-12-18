@@ -13,6 +13,7 @@ from ftm.scoring import (
     judge_norm,
     metric_value,
     min_tokens_per_sec,
+    check_noise,
     rubric_axes,
 )
 from ftm.util import FtmError, write_json, write_jsonl
@@ -140,6 +141,68 @@ def test_accept_rule_tolerance_boundary_and_veto():
     assert ok  # exactly champion - 0.02
     ok, reasons = accept_rule(_cand(), CHAMP, spec(), veto=True)
     assert not ok and any("vetoed" in r for r in reasons)
+
+
+def _outs(passes, fracs=None, k=1):
+    return [{"id": f"g{i:03d}", "check_pass": p,
+             **({"check_pass_frac": fracs[i], "n_samples": k} if fracs else {})} for i, p in enumerate(passes)]
+
+
+def test_check_noise_is_none_without_sampled_answers():
+    """Greedy decoding / one answer per item on both sides: there is no sampling noise to allow for."""
+    assert check_noise(_outs([True, False] * 20), _outs([False, True] * 20)) is None
+    assert check_noise([], _outs([True])) is None
+
+
+def test_check_noise_ignores_churn_between_models():
+    """Items the two models deterministically pass/fail differently are real change, not noise:
+    breaking 15 and fixing 8 of 40 with every answer agreeing gives no slack beyond the flat 0.02."""
+    champ = [True] * 30 + [False] * 10
+    cand = [False] * 15 + [True] * 15 + [True] * 8 + [False] * 2
+    n = check_noise(_outs(cand, [1.0 if c else 0.0 for c in cand], k=3), _outs(champ))
+    assert n["se"] == 0 and n["margin"] == defaults.CHECK_PASS_TOLERANCE
+    ok, _ = accept_rule(_cand(check_pass_rate=0.575, check_noise=n), {**CHAMP, "check_pass_rate": 0.75}, spec(), False)
+    assert not ok
+
+
+def test_check_noise_from_within_item_variance_and_borrowing():
+    # 6 flaky items passing 2 of 3 answers, the rest stable; champion answered once (borrows the variance).
+    fracs = [0.6667] * 6 + [1.0] * 34
+    n = check_noise(_outs([True] * 40, fracs, k=3), _outs([True] * 40))
+    v = 0.6667 * 0.3333 * 3 / 2  # unbiased per-answer variance of a 2-of-3 item
+    expected_se = (6 * (v / 3 + v / 1)) ** 0.5 / 40
+    assert n["answers"] == {"candidate": 3, "champion": 1} and n["n"] == 40
+    assert n["se"] == pytest.approx(expected_se, abs=1e-3)
+    assert n["margin"] == pytest.approx(defaults.CHECK_NOISE_Z * expected_se, abs=1e-3)
+    both = check_noise(_outs([True] * 40, fracs, k=3), _outs([True] * 40, fracs, k=3))
+    assert both["se"] == pytest.approx((6 * 2 * v / 3) ** 0.5 / 40, abs=1e-3)  # both sides sampled
+    extra = _outs([True] * 3, [0.6667, 1.0, 1.0], k=3) + [{"id": "only-candidate", "check_pass": False}]
+    assert check_noise(extra, _outs([True] * 3))["n"] == 3  # unpaired items are left out
+
+
+def test_accept_rule_widens_check_tolerance_to_sampling_noise():
+    noisy = {"n": 40, "se": 0.06, "margin": 0.0984, "answers": {"candidate": 3, "champion": 1}}
+    ok, reasons = accept_rule(_cand(check_pass_rate=0.82, check_noise=noisy), CHAMP, spec(), veto=False)
+    assert ok  # 0.9 - 0.0984 = 0.8016 <= 0.82
+    line = next(r for r in reasons if "check_pass_rate" in r)
+    assert "sampling-noise standard error, 3 vs 1 answers per item" in line and "0.802" in line
+    ok, reasons = accept_rule(_cand(check_pass_rate=0.80, check_noise=noisy), CHAMP, spec(), veto=False)
+    assert not ok  # a drop beyond the noise still fails
+    quiet = {"n": 40, "se": 0.0, "margin": defaults.CHECK_PASS_TOLERANCE, "answers": {"candidate": 3, "champion": 3}}
+    ok, reasons = accept_rule(_cand(check_pass_rate=0.87, check_noise=quiet), CHAMP, spec(), veto=False)
+    assert not ok and any(f"- {defaults.CHECK_PASS_TOLERANCE})" in r for r in reasons)
+
+
+def test_item_scores_and_aggregate_use_sampled_fractions():
+    outs = [{"id": "a", "source": "real", "checks": {"x": True, "y": True}, "check_pass": True, "check_score": 1.0,
+             "check_pass_frac": 0.6667, "checks_frac": {"x": 1.0, "y": 0.6667}, "check_score_mean": 0.8333},
+            {"id": "b", "source": "real", "checks": {"x": False, "y": True}, "check_pass": False, "check_score": 0.5}]
+    items = item_scores(outs, {}, {}, AXES)
+    assert items[0]["check_pass_frac"] == pytest.approx(0.6667) and items[1]["check_pass_frac"] == 0.0
+    assert items[0]["check_score"] == pytest.approx(0.8333)  # the mean over answers feeds the item score
+    agg = aggregate(items, {}, AXES)
+    assert agg["check_pass_rate"] == pytest.approx(0.3333, abs=1e-4)
+    assert agg["by_check"] == {"x": 0.5, "y": pytest.approx(0.8333, abs=1e-4)}
 
 
 def test_accept_rule_score_margin_without_pairwise():

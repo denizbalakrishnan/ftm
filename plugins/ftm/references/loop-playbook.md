@@ -15,7 +15,12 @@ helps you check it and choose well when the evidence points elsewhere.
 Read the sections in this order and write down one line each:
 
 1. **Outcome**: accepted or rejected, and by which accept rule (checks, win rate / score, speed,
-   veto). A rejection by the speed rule is a hardware/quant problem, not a data problem.
+   veto). A rejection by the speed rule is a hardware/quant problem, not a data problem. The checks
+   rule allows drops that sampling noise explains when the eval sampled several answers per item (the
+   line then names the sampling-noise standard error), so such a FAIL is a real regression. A line
+   ending "- 0.02)" had no noise estimate (one answer per item on both sides, e.g. `--samples 1` or a
+   champion from before sampling): at temperature > 0 a 1-2 item drop there may still be seed noise; a difference of an item or two between rounds'
+   check rates is not a signal by itself.
 2. **Acceptance criteria table**: which criteria are unmet and how far from the threshold.
 3. **Failing checks** (clustered): the biggest cluster is usually the cheapest win. Its `shape` line
    says how it fails: more values than the reference means the model invents or over-extracts

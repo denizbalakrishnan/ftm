@@ -114,12 +114,18 @@ def item_scores(outputs: list[dict[str, Any]], judgments: dict[str, dict[str, An
     for out in outputs:
         item_id = str(out.get("id"))
         checks = out.get("checks") or {}
-        check_score = out.get("check_score")
+        check_score = out.get("check_score_mean", out.get("check_score"))
         if check_score is None and checks:
             check_score = sum(1 for v in checks.values() if v) / len(checks)
         check_pass = out.get("check_pass")
         if check_pass is None and checks:
             check_pass = all(checks.values())
+        # Sampled more than once (eval_samples): rates use the pass fractions over the answers.
+        frac = out.get("check_pass_frac")
+        check_pass_frac = (float(frac) if isinstance(frac, (int, float)) and not isinstance(frac, bool)
+                           else None if check_pass is None else (1.0 if check_pass else 0.0))
+        checks_frac = {n: float((out.get("checks_frac") or {}).get(n, 1.0 if v else 0.0))
+                       for n, v in checks.items()}
         j = judgments.get(item_id) or {}
         jq = judge_norm(j.get("candidate_scores"), axes)
         r = (ratings.get(item_id) or {}).get("rating")
@@ -136,7 +142,8 @@ def item_scores(outputs: list[dict[str, Any]], judgments: dict[str, dict[str, An
             elif r <= 2:
                 pref = "champion"
         rows.append({"id": item_id, "source": out.get("source") or "unknown", "checks": checks,
-                     "check_pass": check_pass, "check_score": check_score, "judge_quality": jq,
+                     "check_pass": check_pass, "check_pass_frac": check_pass_frac, "checks_frac": checks_frac,
+                     "check_score": check_score, "judge_quality": jq,
                      "rating": r, "quality": quality,
                      "score": None if score is None else round(score, 4), "preference": pref})
     return rows
@@ -145,8 +152,15 @@ def item_scores(outputs: list[dict[str, Any]], judgments: dict[str, dict[str, An
 # ---- aggregate ------------------------------------------------------------------------------
 
 
+def _pass_value(i: dict[str, Any]) -> float | None:
+    """An item row's check pass as a number (its pass fraction when sampled more than once)."""
+    if i.get("check_pass_frac") is not None:
+        return float(i["check_pass_frac"])
+    return None if i.get("check_pass") is None else (1.0 if i["check_pass"] else 0.0)
+
+
 def _group(items: list[dict[str, Any]]) -> dict[str, Any]:
-    passes = [1.0 if i["check_pass"] else 0.0 for i in items if i["check_pass"] is not None]
+    passes = [v for v in (_pass_value(i) for i in items) if v is not None]
     return {"n": len(items), "check_pass_rate": mean(passes),
             "quality": mean(i["quality"] for i in items), "score": mean(i["score"] for i in items)}
 
@@ -171,7 +185,8 @@ def aggregate(items: list[dict[str, Any]], judgments: dict[str, dict[str, Any]],
     out["by_rubric"] = by_rubric
 
     names = sorted({name for i in items for name in i["checks"]})
-    out["by_check"] = {n: mean(1.0 if i["checks"][n] else 0.0 for i in items if n in i["checks"])
+    out["by_check"] = {n: mean((i.get("checks_frac") or {}).get(n, 1.0 if i["checks"][n] else 0.0)
+                               for i in items if n in i["checks"])
                        for n in names}
 
     pairwise = [i["preference"] for i in items if i["preference"] in ("candidate", "champion", "tie")]
@@ -280,6 +295,7 @@ def compute_metrics(pp: ProjectPaths, spec: Any, round: int) -> dict[str, Any]:
     metrics: dict[str, Any] = {
         "round": round,
         **agg,
+        "eval_samples": int(data["summary"].get("eval_samples") or 1),
         "tokens_per_sec": _tokens_per_sec(data["summary"], export, data["outputs"]),
         "chosen_quant": export.get("chosen_quant"),
         "peak_vram_mb": telemetry.get("peak_vram_mb"),
@@ -295,6 +311,63 @@ def compute_metrics(pp: ProjectPaths, spec: Any, round: int) -> dict[str, Any]:
 
 def _fmt(v: Any) -> str:
     return "n/a" if v is None else (f"{v:.3f}" if isinstance(v, float) else str(v))
+
+
+def _output_pass(row: dict[str, Any]) -> float | None:
+    """An eval outputs.jsonl row's check pass: its pass fraction when sampled, else 1/0, None if unknown."""
+    frac = row.get("check_pass_frac")
+    if isinstance(frac, (int, float)) and not isinstance(frac, bool):
+        return float(frac)
+    cp = row.get("check_pass")
+    if cp is None and row.get("checks"):
+        cp = all((row.get("checks") or {}).values())
+    return None if cp is None else (1.0 if cp else 0.0)
+
+
+def _answers(row: dict[str, Any]) -> int:
+    k = row.get("n_samples")
+    return int(k) if isinstance(k, int) and not isinstance(k, bool) and k >= 1 else 1
+
+
+def check_noise(candidate_outputs: list[dict[str, Any]], champion_outputs: list[dict[str, Any]]
+                ) -> dict[str, Any] | None:
+    """Sampling noise in the check-pass difference candidate - champion, from the eval answers.
+
+    Seed noise shows inside an item: the same model passing on one sampled answer and failing on
+    another. Per golden item with K >= 2 answers and pass fraction p, the unbiased per-answer
+    variance is p(1-p)K/(K-1); the item's rate then varies by that / K. A side answered once (old
+    rounds, `--samples 1`) borrows the other side's per-item variance, which is exactly what it is
+    if the two models do not differ. Items the models really pass or fail differently add nothing,
+    so churn never widens the margin. Returns {"n", "se", "margin", "answers": {"candidate",
+    "champion"}} with se the standard error of the difference of the two check-pass rates and
+    margin = max(CHECK_PASS_TOLERANCE, CHECK_NOISE_Z * se). None when no item pairs up on both
+    sides, or neither side was sampled more than once (greedy decoding has no sampling noise).
+    """
+    champ = {str(r.get("id")): r for r in champion_outputs}
+    pairs = []
+    for c in candidate_outputs:
+        h = champ.get(str(c.get("id")))
+        if h is not None and _output_pass(c) is not None and _output_pass(h) is not None:
+            pairs.append((c, h))
+    kc = max((_answers(c) for c, _ in pairs), default=1)
+    kh = max((_answers(h) for _, h in pairs), default=1)
+    if not pairs or (kc < 2 and kh < 2):
+        return None
+
+    def var(row: dict[str, Any]) -> float | None:
+        k, p = _answers(row), _output_pass(row)
+        return None if k < 2 or p is None else p * (1 - p) * k / (k - 1)
+
+    total = 0.0
+    for c, h in pairs:
+        vc, vh = var(c), var(h)
+        vc = vh if vc is None else vc
+        vh = vc if vh is None else vh
+        total += (vc or 0.0) / _answers(c) + (vh or 0.0) / _answers(h)
+    n = len(pairs)
+    se = total ** 0.5 / n
+    return {"n": n, "se": round(se, 4), "answers": {"candidate": kc, "champion": kh},
+            "margin": round(max(defaults.CHECK_PASS_TOLERANCE, defaults.CHECK_NOISE_Z * se), 4)}
 
 
 def accept_rule(candidate: dict[str, Any], champion: dict[str, Any] | None, spec: Any,
@@ -313,12 +386,19 @@ def accept_rule(candidate: dict[str, Any], champion: dict[str, Any] | None, spec
         if c_cpr is None or h_cpr is None:
             reasons.append("PASS check_pass_rate: no deterministic checks to compare")
         else:
-            floor = h_cpr - defaults.CHECK_PASS_TOLERANCE
+            noise = candidate.get("check_noise") or {}
+            margin = noise.get("margin")
+            if isinstance(margin, (int, float)) and margin > defaults.CHECK_PASS_TOLERANCE:
+                k = noise.get("answers") or {}
+                why = (f"{defaults.CHECK_NOISE_Z} x {_fmt(float(noise.get('se')))} sampling-noise standard error, "
+                       f"{k.get('candidate')} vs {k.get('champion')} answers per item: a smaller drop is noise")
+            else:
+                margin, why = defaults.CHECK_PASS_TOLERANCE, f"{defaults.CHECK_PASS_TOLERANCE}"
+            floor = h_cpr - margin
             good = c_cpr >= floor - 1e-9
             ok &= good
             reasons.append(f"{'PASS' if good else 'FAIL'} check_pass_rate {_fmt(c_cpr)} "
-                           f"{'>=' if good else '<'} {_fmt(floor)} (champion {_fmt(h_cpr)} - "
-                           f"{defaults.CHECK_PASS_TOLERANCE})")
+                           f"{'>=' if good else '<'} {_fmt(floor)} (champion {_fmt(h_cpr)} - {why})")
         win = candidate.get("win_rate")
         if win is not None:
             good = win >= defaults.WIN_RATE_ACCEPT - 1e-9
