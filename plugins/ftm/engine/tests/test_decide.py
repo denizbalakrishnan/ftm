@@ -308,6 +308,12 @@ def test_suggest_rubric_and_rank_up():
     s = _s(tel=tel, hist=hist)
     assert s["change"] == "rank_up" and s["changes"] == {"lora_r": 32, "lora_alpha": 64}
     assert _s(tel={**TEL, "peak_vram_mb": 4000}, hist=hist)["change"] == "targeted_data:lowest_items"
+    # a GPU that also drives the display: 2000 MB is under half the card, but most of what was free when the run
+    # started -> no headroom for a bigger adapter
+    tight = {**tel, "vram_total_mb": 4096, "vram_free_mb": 2600, "os": "windows"}
+    assert _s(tel=tight, hist=hist)["change"] == "targeted_data:lowest_items"
+    roomy = {**tel, "vram_total_mb": 4096, "vram_free_mb": 3900, "os": "windows"}
+    assert _s(tel=roomy, hist=hist)["change"] == "rank_up"
 
 
 def test_feedback_groups_checks_failing_on_the_same_items(tmp_path):

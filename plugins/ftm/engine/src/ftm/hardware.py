@@ -166,6 +166,135 @@ def _nvidia_smi_path() -> str | None:
     return None
 
 
+# Windows: dedicated GPU memory per adapter and per process from the "GPU Adapter/Process Memory" performance
+# counters (nvidia-smi shows [N/A] per process under WDDM). Lines: "A\t<luid>\t<bytes>" per adapter and
+# "P\t<pid>\t<luid>\t<name>\t<bytes>" per process and adapter. Counter names are localized on non-English Windows;
+# there the query returns nothing and the hint falls back to the generic text.
+_WIN_GPU_USERS_PS = (
+    "$ErrorActionPreference='SilentlyContinue';"
+    "foreach($s in (Get-Counter '\\GPU Adapter Memory(*)\\Dedicated Usage').CounterSamples){"
+    " if($s.InstanceName -match 'luid_(0x[0-9a-f]+_0x[0-9a-f]+)'){ \"A`t$($Matches[1])`t$([int64]$s.CookedValue)\" } }"
+    "foreach($s in (Get-Counter '\\GPU Process Memory(*)\\Dedicated Usage').CounterSamples){"
+    " if($s.CookedValue -gt 0 -and $s.InstanceName -match 'pid_(\\d+)_luid_(0x[0-9a-f]+_0x[0-9a-f]+)'){"
+    " $p=[int]$Matches[1]; $l=$Matches[2]; $n=(Get-Process -Id $p).ProcessName;"
+    " \"P`t$p`t$l`t$n`t$([int64]$s.CookedValue)\" } }"
+)
+# Windows processes that draw the screen on the display GPU (named in hints instead of their exe names)
+_DESKTOP_PROCS = {"dwm": "the Windows desktop compositor (dwm.exe)", "csrss": "Windows (csrss.exe)",
+                  "explorer": "Windows Explorer"}
+
+
+def parse_gpu_process_memory(output: str, exclude_pids: tuple[int, ...] = ()) -> list[dict[str, Any]]:
+    """Parse "<pid>\\t<name>\\t<bytes>" lines into [{"pid", "name", "mb"}], one per pid (lines of one pid are
+    summed), largest first. Lines that do not parse are skipped; processes under 1 MB are dropped."""
+    per: dict[int, dict[str, Any]] = {}
+    for line in output.splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) != 3 or not parts[0].isdigit() or not parts[2].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid in exclude_pids:
+            continue
+        e = per.setdefault(pid, {"pid": pid, "name": parts[1].strip() or f"pid {pid}", "mb": 0.0})
+        e["mb"] += int(parts[2]) / 2**20
+    out = [dict(e, mb=int(round(e["mb"]))) for e in per.values() if e["mb"] >= 1]
+    return sorted(out, key=lambda e: -e["mb"])
+
+
+def parse_windows_gpu_counters(output: str, gpu_used_mb: float | None) -> str:
+    """Keep the process lines of one adapter, as "<pid>\\t<name>\\t<bytes>" for `parse_gpu_process_memory`.
+
+    The adapter is the one whose dedicated usage is closest to nvidia-smi's used memory for the assessed GPU (the
+    counters name adapters by LUID only); without that figure, the busiest adapter. Lines of other adapters (an
+    integrated GPU, a second card) are dropped, so nothing is counted twice or for the wrong GPU."""
+    adapters: dict[str, int] = {}
+    procs: list[tuple[str, str, str, str]] = []
+    for line in output.splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) == 3 and parts[0] == "A" and parts[2].isdigit():
+            adapters[parts[1]] = int(parts[2])
+        elif len(parts) == 5 and parts[0] == "P" and parts[1].isdigit() and parts[4].isdigit():
+            procs.append((parts[1], parts[2], parts[3], parts[4]))
+    if not adapters:
+        return ""
+    if gpu_used_mb is not None:
+        luid = min(adapters, key=lambda k: abs(adapters[k] / 2**20 - gpu_used_mb))
+    else:
+        luid = max(adapters, key=lambda k: adapters[k])
+    return "\n".join(f"{pid}\t{name}\t{b}" for pid, lu, name, b in procs if lu == luid)
+
+
+def gpu_memory_users(gpu: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Processes holding dedicated memory on `gpu` (a `query_nvidia` entry), largest first; [] where it cannot be
+    measured.
+
+    Windows reads the performance counters (1-2 s: call it only when VRAM is short). Elsewhere nvidia-smi lists
+    the compute processes of that GPU (graphics-only processes are not listed there)."""
+    gpu = gpu or {}
+    if sys.platform == "win32":
+        rc, out = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _WIN_GPU_USERS_PS], timeout=20)
+        if rc != 0:
+            return []
+        return parse_gpu_process_memory(parse_windows_gpu_counters(out, gpu.get("vram_used_mb")), (os.getpid(),))
+    exe = _nvidia_smi_path()
+    if not exe:
+        return []
+    uuid = None
+    if gpu.get("index") is not None:
+        rc, out = _run([exe, "--query-gpu=index,uuid", "--format=csv,noheader"])
+        for line in out.splitlines() if rc == 0 else []:
+            head, _, tail = line.partition(",")
+            if head.strip() == str(gpu["index"]):
+                uuid = tail.strip()
+    rc, out = _run([exe, "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+                    "--format=csv,noheader,nounits"])
+    if rc != 0:
+        return []
+    lines = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 4 or (uuid and parts[0] != uuid):
+            continue
+        mb = _num(parts[-1])
+        if mb is not None and parts[1].isdigit():
+            name = Path(", ".join(parts[2:-1]).replace("\\", "/")).name
+            lines.append(f"{parts[1]}\t{name}\t{int(mb * 2**20)}")
+    return parse_gpu_process_memory("\n".join(lines), (os.getpid(),))
+
+
+def label_ftm_jobs(users: list[dict[str, Any]], jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Name the processes of running ftm jobs (`jobs.list_jobs` views) "ftm <kind> job" and mark them."""
+    by_pid = {}
+    for j in jobs:
+        for key in ("pid", "launcher_pid"):
+            if j.get(key):
+                by_pid[int(j[key])] = j
+    out = []
+    for u in users:
+        j = by_pid.get(u["pid"])
+        out.append(dict(u, name=f"ftm {j.get('kind')} job {j.get('id')}", ftm_job=j.get("id")) if j else u)
+    return out
+
+
+def vram_users_hint(users: list[dict[str, Any]], top: int = 4) -> str:
+    """Sentences naming the biggest VRAM holders, with advice for running ftm jobs and the desktop compositor."""
+    if not users:
+        return ""
+    shown = users[:top]
+    named = [f"{_DESKTOP_PROCS.get(u['name'].lower(), u['name'])} ~{u['mb']} MB" for u in shown]
+    text = f"Largest VRAM users: {', '.join(named)}."
+    jobs = [u["ftm_job"] for u in shown if u.get("ftm_job")]
+    if jobs:
+        text += (f" An ftm job is still running and holds VRAM: let it finish (`ftm job wait {jobs[0]}`); it is "
+                 "not another program to close.")
+    if any(u["name"].lower() == "dwm" for u in shown):
+        text += (" This GPU also draws your screen, and the desktop compositor's share grows with screen "
+                 "resolution and with apps that draw a lot (wallpaper engines, overlays, browsers, chat apps): "
+                 "quit those fully (from the tray too), then sign out and back in to shrink it. Plugging the "
+                 "monitor into the motherboard's video output, if the CPU has graphics, frees it entirely.")
+    return text
+
+
 def query_nvidia() -> tuple[list[dict[str, Any]], str | None]:
     """Return (gpus, note). note explains a failure to query an installed nvidia-smi."""
     exe = _nvidia_smi_path()
@@ -504,13 +633,19 @@ def assess(hw: dict[str, Any]) -> tuple[list[dict[str, str]], list[dict[str, str
         if usable < defaults.MIN_CUDA_USABLE_VRAM_GB:
             busy = gpu["vram_used_mb"] / 1024
             enough_total = gpu["vram_total_mb"] / 1024 >= defaults.MIN_CUDA_USABLE_VRAM_GB
-            hint = (f"{busy:.1f} GB of VRAM is in use by other programs (games, browsers, video apps"
-                    + (", Ollama" if hw.get("ollama", {}).get("resident_vram_gb") else "")
-                    + "). Close them and run `ftm doctor` again."
+            users = hw.get("vram_users") or []
+            hint = (f"{busy:.1f} GB of VRAM is in use"
+                    + (". " + vram_users_hint(users) if users else " by other programs"
+                       " (games, browsers, video apps"
+                       + (", Ollama" if hw.get("ollama", {}).get("resident_vram_gb") else "") + ").")
+                    + (" Close the other programs you can and run `ftm doctor` again once the job ends."
+                       if any(u.get("ftm_job") for u in users) else " Close them and run `ftm doctor` again.")
                     if enough_total else
                     f"Training needs a GPU with at least {defaults.MIN_CUDA_USABLE_VRAM_GB:.0f} GB of free VRAM.")
-            blockers.append(_issue("LOW_VRAM", f"Only {usable:.2f} GB of VRAM is free on {gpu['name']} "
-                                   f"(need {defaults.MIN_CUDA_USABLE_VRAM_GB:.1f} GB).", hint, "train"))
+            blockers.append(_issue("LOW_VRAM", f"Only {usable:.2f} GB of VRAM is free on {gpu['name']}: a first "
+                                   f"training run needs {defaults.MIN_CUDA_USABLE_VRAM_GB:.1f} GB. Later rounds of a "
+                                   "project may still train with less when earlier runs on this GPU measured less "
+                                   "(`ftm train` checks and says so).", hint, "train"))
     elif accel == "mps":
         if (hw.get("ram_gb") or 0) < defaults.MPS_MIN_RAM_GB:
             blockers.append(_issue(
@@ -631,6 +766,14 @@ def detect(home: Path) -> dict[str, Any]:
         "home_warnings": home_warnings(home),
         "home_source": home_source(home),
     }
+    if accel == "cuda" and usable < defaults.MIN_CUDA_USABLE_VRAM_GB:  # name the holders only when it matters
+        users = gpu_memory_users(gpu)
+        try:  # running ftm jobs are named as such, not as programs to close
+            from .jobs import ACTIVE, list_jobs
+            users = label_ftm_jobs(users, [j for j in list_jobs(paths) if j.get("status") in ACTIVE])
+        except Exception:  # noqa: BLE001 - detect() never raises
+            pass
+        hw["vram_users"] = users
     hw["warnings"], hw["blockers"] = assess(hw)
     return hw
 

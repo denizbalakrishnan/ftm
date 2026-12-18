@@ -47,7 +47,15 @@ GGUF_BF16_GB = 3.5
 
 # ---- resources --------------------------------------------------------------
 DISK_RESERVE_GB = 3.0  # never let a step leave less than this free
-MIN_CUDA_USABLE_VRAM_GB = 3.0
+MIN_CUDA_USABLE_VRAM_GB = 3.0  # first run on a GPU; later runs use the need measured there (profile.measured_need)
+# GPU memory a training process holds outside torch's allocator (CUDA context, cuBLAS workspaces). Measured 71 MB on
+# Windows 11 (WDDM, GTX 1650, torch 2.15: per-process dedicated 2485 MB vs 2414 MB reserved); Linux counts the whole
+# context in nvidia-smi (typically 0.3-0.5 GB), so the estimate there is conservative.
+CUDA_CONTEXT_GB = {"windows": 0.1, "other": 0.4}
+# Windows (WDDM) evicts part of other processes' VRAM under pressure and spills the rest to shared system memory
+# instead of failing: on a GTX 1650 driving a 3440x1440 desktop, a run needing 2.49 GB started with 2.64 GB free,
+# the desktop compositor gave back ~0.2 GB and steps ran at full speed (73 s, as with 3.43 GB free).
+WDDM_VRAM_SLACK_GB = 0.2
 WINDOWS_MAX_HOME_CHARS = 60
 VRAM_STEP_UP_BELOW = 0.70
 VRAM_STEP_DOWN_ABOVE = 0.92
@@ -55,9 +63,10 @@ MAX_OOM_RETRIES = 2
 MIN_SEQ_LEN = 512
 
 # ---- training tiers: (min_usable_vram_gb, seq_len, batch, grad_accum, r, alpha) -
-# Effective batch is 16 everywhere. Without a fused/chunked cross-entropy (use_kernels=False) the fp32 logits
-# alone take batch * seq_len * BASE_VOCAB_SIZE * 4 bytes; every tier keeps that under MAX_LOGITS_VRAM_SHARE of
-# its minimum VRAM (17 GB: 2*4096 -> 4.6 GiB; 9 GB: 2*2048 -> 2.3 GiB; 5 GB: 1*2048 -> 1.2 GiB; 3 GB: 0.6 GiB).
+# Effective batch is 16 everywhere. TRL 1.20's SFTTrainer scores the LM head in tiles (fused_lm_head) and never
+# builds the full logits, but the tiers are sized as if it did, so a TRL change cannot make them run out of memory:
+# full fp32 logits would take batch * seq_len * BASE_VOCAB_SIZE * 4 bytes, kept under MAX_LOGITS_VRAM_SHARE of each
+# tier's minimum VRAM (17 GB: 2*4096 -> 4.6 GiB; 9 GB: 2*2048 -> 2.3 GiB; 5 GB: 1*2048 -> 1.2 GiB; 3 GB: 0.6 GiB).
 BASE_VOCAB_SIZE = 151936  # Qwen3 lm_head rows
 MAX_LOGITS_VRAM_SHARE = 0.3
 VRAM_TIERS = [

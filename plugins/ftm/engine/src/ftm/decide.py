@@ -324,12 +324,15 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
                 return r
         last_two = [p.get("accepted") for p in plan_history[-2:]]
         r_now = int(cfg.get("lora_r") or t.get("lora_r") or 0)
-        vram_frac = (_num(t.get("peak_vram_mb")) or 0) / (_num(t.get("vram_total_mb")) or 1) if t.get("vram_total_mb") else None
+        from .profile import vram_need_fraction  # need vs the VRAM free when that run started (not the card total)
+        vram_frac = vram_need_fraction(t) if t.get("vram_total_mb") or t.get("vram_free_mb") else None
         if (len(last_two) == 2 and last_two == [False, False] and 0 < r_now < defaults.SUGGEST_MAX_LORA_R
                 and vram_frac is not None and vram_frac < defaults.VRAM_STEP_UP_BELOW):
             r = out("rank_up", {"lora_r": r_now * 2, "lora_alpha": r_now * 4},
                     f"Doubling LoRA rank to {r_now * 2} gives the adapter enough capacity to beat the champion.",
-                    f"Two rejections in a row with VRAM headroom ({_pct(vram_frac)} peak): capacity may be the limit.")
+                    f"Two rejections in a row with VRAM headroom (the run needed {_pct(vram_frac)} of "
+                    f"{'the VRAM free when it started' if t.get('vram_free_mb') else 'the card'}): capacity may be "
+                    "the limit.")
             if r:
                 return r
         return out("targeted_data:lowest_items", {}, f"Adding rows like the lowest-scoring item types lifts "
@@ -567,6 +570,13 @@ def render_feedback(ctx: dict[str, Any]) -> str:
     L += ["## Hardware", ""]
     peak, total = _num(t.get("peak_vram_mb")), _num(t.get("vram_total_mb"))
     L.append(f"- peak VRAM: {f'{peak:.0f} / {total:.0f} MB ({100 * peak / total:.0f}%)' if peak and total else 'n/a'}")
+    if peak and _num(t.get("vram_free_mb")):
+        from .profile import vram_need_fraction
+        L.append(f"- VRAM headroom: the run needed {100 * (vram_need_fraction(t) or 0):.0f}% of the "
+                 f"{_num(t.get('vram_free_mb')):.0f} MB free when it started (peak + CUDA context"
+                 + (", with what Windows frees under pressure" if t.get("os") == "windows" else "")
+                 + f"); the engine steps batch up below {defaults.VRAM_STEP_UP_BELOW:.0%} and down above "
+                 f"{defaults.VRAM_STEP_DOWN_ABOVE:.0%}")
     L.append(f"- tokens/s: {_f(m.get('tokens_per_sec'), 1)} (target {ctx['min_tps']})")
     L.append(f"- chosen quant: {m.get('chosen_quant') or 'n/a'}")
     if t:

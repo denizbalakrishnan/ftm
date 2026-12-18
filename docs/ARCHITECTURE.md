@@ -223,7 +223,7 @@ train (GPU UUIDs and an empty value are left alone). Export needs no pin (the me
 | `data_manifest.json` | `ftm data build` | counts by source, dropped rows + reasons, sha256 |
 | `train_config.json` | worker | resolved TrainConfig (§9) |
 | `adapter/` | worker | PEFT adapter |
-| `telemetry.json` | worker | `{"peak_vram_mb", "vram_total_mb", "train_seconds", "steps", "final_loss", "loss_curve": [[step, loss]], "oom_retries", "precision", "seq_len", "batch_size", "grad_accum", "lora_r", "device", "gpu_index"}` (`gpu_index`: the pinned nvidia-smi index, null off CUDA) |
+| `telemetry.json` | worker | `{"peak_vram_mb", "vram_total_mb", "train_seconds", "steps", "final_loss", "loss_curve": [[step, loss]], "oom_retries", "precision", "seq_len", "batch_size", "grad_accum", "lora_r", "device", "gpu_index", "os", "vram_free_mb", "max_row_tokens", "gradient_checkpointing"}` (`gpu_index`: the pinned nvidia-smi index, null off CUDA; `vram_free_mb`: free VRAM when the run started, CUDA only; `max_row_tokens`: longest row trained, at most `seq_len`; rounds recorded before these fields get `max_row_tokens` from their `train_config.json` data stats) |
 | `export.json` | worker | `{"gguf_bf16_bytes", "candidates": [{"quant","bytes","tokens_per_sec","fully_on_gpu","size_vram"}], "chosen_quant", "ollama_model", "llama_cpp_tag", "met_target", "tokens_per_sec", "fully_on_gpu", "warnings", "created", ...}`; a re-export (§13) keeps the round's `candidates`, `met_target`, `min_tokens_per_sec`, `require_gpu`, `tokens_per_sec`, `fully_on_gpu`, `created` and adds `"reexported": iso, "reexport_bench": {"tokens_per_sec","fully_on_gpu","error"}` |
 | `eval/outputs.jsonl` | eval worker | `{"id","source","input","reference","output","checks": {"<name>": bool},"check_pass": bool,"check_score": 0-1,"latency_s","tokens_per_sec"}`; `input` is the user text for single-turn items and, for multi-turn items, the whole prior conversation as role-tagged messages (including the record's own system message, not the injected spec prompt) |
 | `eval/summary.json` | eval worker | `{"n","check_pass_rate","mean_check_score","tokens_per_sec","by_check": {...}}` |
@@ -276,22 +276,36 @@ Tier table (usable VRAM = total − idle use; all values in `defaults.py`):
 
 | usable VRAM | seq_len | batch × accum | r / alpha | fp32 logits (batch × seq × vocab × 4 B) |
 |---|---|---|---|---|
-| < 3.0 GB (CUDA) | refuse (doctor explains) | | | |
+| < 3.0 GB (CUDA) | first run: refuse (doctor explains); later runs: lowest tier when the measured need fits (below) | | | |
 | 3.0–5 GB | 1024 | 1 × 16 | 16 / 32 | 0.6 GiB |
 | 5–9 GB | 2048 | 1 × 16 | 16 / 32 | 1.2 GiB |
 | 9–17 GB | 2048 | 2 × 8 | 32 / 64 | 2.3 GiB |
 | ≥ 17 GB | 4096 | 2 × 8 | 64 / 128 | 4.6 GiB |
 | Apple MPS (≥ `MPS_MIN_RAM_GB` = 16 GB unified memory) | 1024 | 1 × 8 | 16 / 32 | |
 
-Effective batch is 16 on every CUDA tier. Without a fused cross-entropy the fp32 logits alone take
-batch × seq_len × `BASE_VOCAB_SIZE` (151936) × 4 bytes; every tier keeps that ≤
-`MAX_LOGITS_VRAM_SHARE` (0.3) of its minimum VRAM. On Apple Silicon below 16 GB unified memory
+Effective batch is 16 on every CUDA tier. TRL 1.20's SFTTrainer scores the LM head in tiles
+(`fused_lm_head`) and never builds the full logits, but the tiers are sized as if it did: fp32 logits
+would take batch × seq_len × `BASE_VOCAB_SIZE` (151936) × 4 bytes, kept ≤ `MAX_LOGITS_VRAM_SHARE`
+(0.3) of each tier's minimum VRAM. On Apple Silicon below 16 GB unified memory
 training is refused (`LOW_UNIFIED_MEMORY`, doctor blocker of scope train, also raised by the train
 job except with `--smoke`): the fp32 weights alone are ~8.1 GB.
 
-Hardware fitting from history: if the previous round's `peak_vram_mb / vram_total_mb` < 0.70 the
-next round may step `batch_size` up (halving `grad_accum`); if > 0.92 or an OOM retry happened,
-it halves `batch_size` (doubling `grad_accum`). At batch 1 with peak > 0.92 and no OOM the config
+Measured need (`profile.measured_need`): below the 3.0 GB first-run minimum a CUDA run is admitted
+when an earlier clean QLoRA run (no OOM retry, no spill, not smoke) on a same-size GPU covers the
+planned run - longest row (`max_row_tokens`, not just `seq_len`: there is no packing), `batch_size`,
+`lora_r`, storage precision and activation checkpointing all at least as large - and that run's peak
+reserved VRAM + `CUDA_CONTEXT_GB` (0.1 GB on Windows, measured; 0.4 GB elsewhere) ≤ free VRAM +
+`WDDM_VRAM_SLACK_GB` (0.2 GB, Windows only: WDDM evicts part of other processes' VRAM under
+pressure and spills instead of failing). The closest covering run is the evidence (the highest peak
+among covering runs of that smallest size). Otherwise `LOW_VRAM` quotes the threshold that applied.
+This is what lets a 4 GB card that also drives the desktop (whose compositor can hold 1.3 GB) train.
+
+Hardware fitting from history: the headroom ratio is the previous run's need against the VRAM free
+now - on CUDA `(peak_vram_mb/1024 + CUDA_CONTEXT_GB) / (usable now + WDDM slack)`, elsewhere
+`peak_vram_mb / vram_total_mb`. Below 0.70 the next round may step `batch_size` up (halving
+`grad_accum`); above 0.92 or after an OOM retry it halves `batch_size` (doubling `grad_accum`).
+`decide`'s `rank_up` suggestion uses the same ratio against the run's own `vram_free_mb` (old
+telemetry without it: peak / total). At batch 1 with peak > 0.92 and no OOM the config
 is kept (a smaller `seq_len` would cut training rows) and `reasons` says so: lower `lora_r`
 (`ftm plan --change lora_r=<r/2>`) or close programs using VRAM. On OOM inside a run (CUDA or MPS):
 batch > 1 → halve `batch_size`; batch 1 → halve `seq_len` (min 512); `grad_accum` doubles either

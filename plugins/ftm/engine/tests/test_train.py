@@ -225,6 +225,25 @@ def test_load_history_reads_earlier_rounds(tmp_path):
     assert hist == [{"round": 1, "peak_vram_mb": 3000, "vram_total_mb": 4096}]
 
 
+def test_load_history_fills_the_longest_row_of_old_telemetry(tmp_path):
+    paths = make_project(tmp_path, "hist", payment_rows(2), rnd=4)
+    pp = paths.project("hist")
+    write_json(pp.round_dir(1) / "telemetry.json", {"peak_vram_mb": 2618, "seq_len": 768})
+    write_json(pp.round_dir(1) / "train_config.json", {"data_stats": {"max_tokens": 698}})
+    write_json(pp.round_dir(2) / "telemetry.json", {"peak_vram_mb": 2618, "seq_len": 512})
+    write_json(pp.round_dir(2) / "train_config.json", {"data_stats": {"max_tokens": 900}})  # truncated at 512
+    write_json(pp.round_dir(3) / "telemetry.json", {"peak_vram_mb": 2618, "seq_len": 768, "max_row_tokens": 600})
+    hist = train.load_history(pp, 4)
+    assert [h.get("max_row_tokens") for h in hist] == [698, 512, 600]
+
+
+def test_max_row_tokens():
+    assert train.max_row_tokens([300, 698, 900], 768, dropped=True) == 698
+    assert train.max_row_tokens([300, 698, 900], 768, dropped=False) == 768  # truncated rows fill the window
+    assert train.max_row_tokens([300, 400], 768, dropped=False) == 400
+    assert train.max_row_tokens([], 768, dropped=False) is None
+
+
 def test_build_telemetry_has_contract_fields():
     t = train.build_telemetry(CFG_4GB, peak_vram_mb=3001.23, vram_total_mb=4096.0, train_seconds=100.0, steps=20,
                               loss_curve=[[1, 2.0], [20, 0.5]], oom_retries=1, extra={"nan_restart": False})

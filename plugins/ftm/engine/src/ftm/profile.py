@@ -206,6 +206,96 @@ def last_telemetry(history: list[dict[str, Any]] | None, device: str,
     return None
 
 
+def _telemetry(entry: Any) -> dict[str, Any] | None:
+    if not isinstance(entry, dict):
+        return None
+    return entry.get("telemetry") if isinstance(entry.get("telemetry"), dict) else entry
+
+
+def _f(v: Any) -> float | None:
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def cuda_context_gb(os_kind: str | None) -> float:
+    return defaults.CUDA_CONTEXT_GB["windows" if os_kind == "windows" else "other"]
+
+
+def vram_slack_gb(os_kind: str | None) -> float:
+    """VRAM other programs give back under pressure (Windows/WDDM only; elsewhere none is assumed)."""
+    return defaults.WDDM_VRAM_SLACK_GB if os_kind == "windows" else 0.0
+
+
+_DTYPE_BYTES = {"fp16": 2, "bf16": 2, "fp32": 4}
+
+
+def run_tokens(seq_len: int, max_row_tokens: Any = None) -> int:
+    """Longest sequence a run actually processes: its longest row (no packing, dynamic padding), at most seq_len."""
+    longest = _f(max_row_tokens)
+    return min(int(seq_len), int(longest)) if longest else int(seq_len)
+
+
+def _covers(t: dict[str, Any], plan: dict[str, Any]) -> bool:
+    """Is the measured run `t` at least as large, in every way that adds VRAM, as the planned run?"""
+    if run_tokens(int(t.get("seq_len") or 0), t.get("max_row_tokens")) < plan["tokens"]:
+        return False
+    if int(t.get("batch_size") or 0) < plan["batch_size"] or int(t.get("lora_r") or 0) < plan["lora_r"]:
+        return False
+    if _DTYPE_BYTES.get(str(t.get("precision")), 0) < _DTYPE_BYTES.get(plan["precision"], 4):
+        return False  # unknown precision never covers
+    # without activation checkpointing every layer keeps its activations; old telemetry did not record the flag,
+    # and the default (on) is assumed there, so it only covers plans that keep it on
+    return t.get("gradient_checkpointing") is False or plan["gradient_checkpointing"] is not False
+
+
+def measured_need(history: list[dict[str, Any]] | None, vram_total_mb: float | None, plan: dict[str, Any],
+                  os_kind: str | None) -> dict[str, Any] | None:
+    """VRAM (GB) the planned QLoRA run needs on this GPU, measured by earlier runs, or None without evidence.
+
+    `plan`: tokens (longest row it will process), batch_size, lora_r, precision, gradient_checkpointing.
+    Evidence: clean CUDA QLoRA runs (no OOM retry, no spill, not smoke) on a same-size GPU that cover the plan
+    (`_covers`). Each is an upper bound, so the closest one is used: among the covering runs of the smallest size
+    (tokens, batch, lora_r) the highest peak reserved VRAM (repeats of that size hedge allocator noise), plus the
+    CUDA context."""
+    covering: list[tuple[tuple[int, int, int], float, Any]] = []
+    for entry in history or []:
+        t = _telemetry(entry)
+        if not t or t.get("device") != "cuda" or t.get("smoke") or int(t.get("oom_retries") or 0):
+            continue
+        if t.get("method") not in (None, "qlora") or any("spilled" in str(w) for w in t.get("warnings") or []):
+            continue
+        peak, total = _f(t.get("peak_vram_mb")), _f(t.get("vram_total_mb"))
+        if not peak or not total or not vram_total_mb or abs(total - vram_total_mb) > 0.1 * vram_total_mb:
+            continue
+        if not _covers(t, plan):
+            continue
+        size = (run_tokens(int(t["seq_len"]), t.get("max_row_tokens")), int(t["batch_size"]), int(t["lora_r"]))
+        covering.append((size, peak, entry.get("round")))
+    if not covering:
+        return None
+    smallest = min(c[0] for c in covering)
+    size, peak, rnd = max((c for c in covering if c[0] == smallest), key=lambda c: c[1])
+    return {"peak_vram_mb": peak, "round": rnd, "need_gb": round(peak / 1024 + cuda_context_gb(os_kind), 2)}
+
+
+def vram_need_fraction(t: dict[str, Any], free_gb: float | None = None, os_kind: str | None = None) -> float | None:
+    """A run's VRAM need (peak reserved + CUDA context) as a share of the VRAM available for training: `free_gb`
+    (plus the Windows slack), else the free VRAM the run itself started with (telemetry `vram_free_mb`/`os`).
+    Old telemetry without either: peak / card total, as before. None without a peak."""
+    peak = _f(t.get("peak_vram_mb"))
+    if not peak:
+        return None
+    os_kind = os_kind or t.get("os")
+    if free_gb is None and _f(t.get("vram_free_mb")):
+        free_gb = float(t["vram_free_mb"]) / 1024
+    if free_gb:
+        return (peak / 1024 + cuda_context_gb(os_kind)) / (free_gb + vram_slack_gb(os_kind))
+    total = _f(t.get("vram_total_mb"))
+    return peak / total if total else None
+
+
 def resolve_train_config(hw: dict[str, Any], history: list[dict[str, Any]] | None,
                          overrides: dict[str, Any] | None, data_stats: dict[str, Any] | None = None,
                          smoke: bool = False) -> TrainConfig:
@@ -216,19 +306,47 @@ def resolve_train_config(hw: dict[str, Any], history: list[dict[str, Any]] | Non
     usable = float(hw.get("usable_vram_gb") or 0.0)
     gpu = hw.get("gpu") or {}
     device = accel
+    os_kind = hw.get("os")
 
     if accel == "cuda":
         tier = tier_for(usable)
-        if tier is None:
-            if not smoke:
+        if tier is None and not smoke:
+            # Below the first-run minimum: an earlier clean run on this GPU at least as large as the run planned
+            # here (lowest tier, data cap, overrides) says what it really needs.
+            lowest = min(defaults.VRAM_TIERS, key=lambda t: t[0])
+            cap = data_seq_cap(data_stats)
+            plan_seq = int(clean.get("seq_len") or (min(lowest[1], cap) if cap else lowest[1]))
+            plan = {"tokens": run_tokens(plan_seq, (data_stats or {}).get("max_tokens")),
+                    "batch_size": int(clean.get("batch_size") or lowest[2]),
+                    "lora_r": int(clean.get("lora_r") or lowest[4]),
+                    "precision": clean.get("precision") or precision_for(hw),
+                    "gradient_checkpointing": clean.get("gradient_checkpointing", True)}
+            m = measured_need(history, gpu.get("vram_total_mb"), plan, os_kind)
+            slack = vram_slack_gb(os_kind)
+            if m is not None and usable + slack >= m["need_gb"]:
+                tier = lowest
+                run = f"r{int(m['round']):03d}" if isinstance(m.get("round"), int) else "an earlier run"
+                reasons.append(f"cuda: {usable:.2f} GB free is under the {defaults.MIN_CUDA_USABLE_VRAM_GB:.1f} GB "
+                               f"first-run minimum, but {run} measured {m['need_gb']:.2f} GB for a run this size on "
+                               f"this GPU" + (f" (Windows frees ~{slack:.1f} GB more under pressure)" if slack else ""))
+            else:
+                # the threshold that really applies: the measured need (less the slack), and never above the
+                # first-run minimum, which admits any run on its own
+                need = (min(m["need_gb"] - slack, defaults.MIN_CUDA_USABLE_VRAM_GB) if m is not None
+                        else defaults.MIN_CUDA_USABLE_VRAM_GB)
+                ran_here = last_telemetry(history, "cuda", gpu.get("vram_total_mb")) is not None
+                why = (" (measured by earlier runs on this GPU)." if m is not None else
+                       " (no earlier run on this GPU was at least this large: a larger seq_len, batch_size, lora_r "
+                       "or precision, or gradient_checkpointing off, needs the first-run minimum)." if ran_here
+                       else ".")
                 raise FtmError(
-                    "LOW_VRAM", f"Only {usable:.2f} GB of VRAM is free; QLoRA training needs "
-                    f"{defaults.MIN_CUDA_USABLE_VRAM_GB:.1f} GB.",
+                    "LOW_VRAM", f"Only {usable:.2f} GB of VRAM is free; QLoRA training needs {need:.2f} GB" + why,
                     hint="Close programs using the GPU (games, browsers, Ollama models), then retry. "
                     "`ftm doctor` shows what is in use.", retryable=True, next_actions=["ftm doctor"])
+        if tier is None:
             tier, device = defaults.CPU_SMOKE_TIER, "cpu"
             reasons.append(f"smoke: {usable:.2f} GB VRAM free is too little, using the CPU smoke tier")
-        else:
+        elif not reasons:
             reasons.append(f"cuda tier >= {tier[0]} GB (usable {usable:.2f} GB)")
     elif accel == "mps":
         ram = float(hw.get("ram_gb") or 0.0)
@@ -265,7 +383,16 @@ def resolve_train_config(hw: dict[str, Any], history: list[dict[str, Any]] | Non
     t = last_telemetry(history, device, gpu.get("vram_total_mb") if device == "cuda" else None)
     if t is not None:
         oom = int(t.get("oom_retries") or 0)
-        ratio = float(t["peak_vram_mb"]) / float(t["vram_total_mb"])
+        # CUDA: the last run's need against the VRAM free *now* (a GPU that also drives the display, or runs
+        # other programs, has far less than its total); elsewhere against the device total.
+        if device == "cuda" and usable > 0:
+            ratio = vram_need_fraction(t, usable, os_kind) or 0.0
+            slack = vram_slack_gb(os_kind)
+            peaked = (f"last run needed {ratio:.0%} of the VRAM free now ({usable:.2f} GB"
+                      + (f" + {slack:.1f} GB Windows frees under pressure)" if slack else ")"))
+        else:
+            ratio = float(t["peak_vram_mb"]) / float(t["vram_total_mb"])
+            peaked = f"last run peaked at {ratio:.0%} VRAM"
         t_batch = int(t.get("batch_size") or batch)
         t_seq = int(t.get("seq_len") or seq_len)
         if oom:
@@ -277,21 +404,21 @@ def resolve_train_config(hw: dict[str, Any], history: list[dict[str, Any]] | Non
             # Keep the config and say what the user can change instead.
             longest = (data_stats or {}).get("max_tokens", (data_stats or {}).get("p99_tokens"))
             reasons.append(
-                f"last run peaked at {ratio:.0%} VRAM at batch 1; seq_len {seq_len} is kept because a smaller "
+                f"{peaked} at batch 1; seq_len {seq_len} is kept because a smaller "
                 f"window would cut training rows (longest {longest if longest is not None else 'unknown'} tokens): "
                 f"lower lora_r (`ftm plan --change lora_r={max(4, r // 2)}`) or close programs using VRAM")
             batch = 1
         elif oom or ratio > defaults.VRAM_STEP_DOWN_ABOVE:
             new_batch = max(1, t_batch // 2)
-            reasons.append(f"last run peaked at {ratio:.0%} VRAM with {oom} OOM retr{'y' if oom == 1 else 'ies'}: "
+            reasons.append(f"{peaked} with {oom} OOM retr{'y' if oom == 1 else 'ies'}: "
                            f"batch {t_batch} -> {new_batch}" + (f", seq_len <= {t_seq}" if oom else ""))
             batch = new_batch
         elif ratio < defaults.VRAM_STEP_UP_BELOW and t_batch * 2 <= effective and seq_len <= t_seq:
             batch = t_batch * 2
-            reasons.append(f"last run peaked at {ratio:.0%} VRAM: batch {t_batch} -> {batch}")
+            reasons.append(f"{peaked}: batch {t_batch} -> {batch}")
         else:
             batch = min(t_batch, effective)
-            reasons.append(f"last run peaked at {ratio:.0%} VRAM: keeping batch {batch}")
+            reasons.append(f"{peaked}: keeping batch {batch}")
         accum = max(1, effective // batch)
 
     cfg = TrainConfig(

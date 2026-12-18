@@ -17,7 +17,7 @@ Training is QLoRA (4-bit base + LoRA adapter) on NVIDIA GPUs, plain LoRA on Appl
 
 | Usable VRAM / device | Example GPUs | seq_len | batch × accum | LoRA r / alpha | Precision |
 |---|---|---|---|---|---|
-| < 3 GB (CUDA) | GT 1030, MX 450 | refused | | | |
+| < 3 GB (CUDA) | GT 1030, MX 450; a 4 GB card that also draws a large desktop | first run refused; later rounds train on the lowest tier when earlier runs on that GPU measured a need that fits | | | |
 | 3-5 GB | GTX 1650 4 GB, RTX 3050 4 GB laptop | 1024 | 1 × 16 | 16 / 32 | fp16 on < sm_80 |
 | 5-9 GB | RTX 2060/3060/4060, RTX 3070 laptop | 2048 | 1 × 16 | 16 / 32 | fp16 (Turing) / bf16 (Ampere+) |
 | 9-17 GB | RTX 3080/4070 Ti/4080 | 2048 | 2 × 8 | 32 / 64 | bf16 |
@@ -55,7 +55,7 @@ Blockers stop `ftm setup` or training until fixed; warnings do not. Each comes w
 | `LOW_UNIFIED_MEMORY` | Apple Silicon with < 16 GB unified memory | Training is refused (fp32 weights alone ~8.1 GB, plus activations and macOS). Needs a 16 GB+ Mac or an NVIDIA machine. |
 | `DRIVER` | NVIDIA driver older than 580 | Update the driver from nvidia.com/drivers, reboot, re-run doctor. |
 | `GPU_TOO_OLD` | Compute capability too low for the pinned PyTorch | Needs a GTX 16xx / RTX 20xx or newer, or an Apple Silicon Mac. |
-| `LOW_VRAM` | Less than 3 GB free VRAM | Close games, browsers with hardware acceleration, video apps, or wait for Ollama to unload (`ollama stop <model>`), then re-run doctor. |
+| `LOW_VRAM` | Less than 3 GB free VRAM (doctor), or less than the need measured by earlier runs (train) | Doctor names the largest VRAM users. Close games, browsers with hardware acceleration, video apps, or wait for Ollama to unload (`ollama stop <model>`). If the Windows desktop compositor (dwm.exe) leads, that GPU also draws the screen: quit apps that draw a lot (wallpaper engines, overlays) fully, then sign out and in; later rounds may still train, `ftm train` decides. A running ftm job is named as such: let it finish. |
 | `NO_OLLAMA` | Ollama not installed | Install from https://ollama.com/download and start it. |
 | `OLLAMA_DOWN` | Ollama installed but not answering | Start the Ollama app or `ollama serve`; check the plugin's `ollama_url` setting. |
 | `NO_OLLAMA_CLI` | An Ollama server answers (Docker, another machine) but there is no local `ollama` command | Export creates models with the local ollama CLI from GGUF files on this disk, so it needs Ollama installed and serving on this machine. Using existing models (ask / MCP) still works. |

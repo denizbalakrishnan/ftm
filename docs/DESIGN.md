@@ -108,11 +108,14 @@ suggested change, which the improve skill uses as its starting point.
 
 - `ftm doctor` measures usable VRAM (total minus what other programs, including Ollama, hold) and
   picks a tier: sequence length, batch × accumulation, LoRA rank. Batches stay small (effective
-  batch 16 via accumulation) because the fp32 logits over Qwen3's 152k vocabulary dominate
-  activation memory. With several NVIDIA GPUs, the card doctor sized is the one the train job
+  batch 16 via accumulation); the tiers leave room for full fp32 logits over Qwen3's 152k
+  vocabulary even though TRL scores the LM head in tiles. With several NVIDIA GPUs, the card doctor sized is the one the train job
   pins.
-- Each round records peak VRAM; the next round steps the batch up below 70% and down above 92%
-  or after an OOM retry, keeping the effective batch constant. At batch 1 it keeps the config
+- Each round records peak VRAM and the VRAM free when it started; the next round compares the
+  measured need (peak + CUDA context) with the VRAM free now and steps the batch up below 70% and
+  down above 92% or after an OOM retry, keeping the effective batch constant. The 3 GB minimum
+  applies to the first run only: later runs are admitted on what earlier runs on that GPU measured,
+  so a 4 GB card that also draws a large desktop can keep training. At batch 1 it keeps the config
   and says why: shrinking the window would cut training rows, which teaches truncated answers.
 - On OOM inside a run, the worker halves the batch (at batch 1 the sequence length) and doubles
   accumulation (up to two retries). Sequence length never exceeds the longest training row.

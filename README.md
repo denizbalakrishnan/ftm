@@ -32,8 +32,9 @@ a Python engine that does the heavy lifting.
   model needs the local `ollama` command; a Docker or remote Ollama server can only serve models
   that already exist).
 - **git** (fetches the GGUF converter from llama.cpp).
-- **A GPU**: NVIDIA Turing or newer (GTX 16xx / RTX 20xx+) with ≥ 3 GB free VRAM and driver
-  580+, or an Apple Silicon Mac with ≥ 16 GB memory. Intel Macs are not supported. See
+- **A GPU**: NVIDIA Turing or newer (GTX 16xx / RTX 20xx+) with ≥ 3 GB free VRAM for the first run
+  (later rounds train on what earlier runs measured, so a 4 GB card that also draws the desktop
+  works) and driver 580+, or an Apple Silicon Mac with ≥ 16 GB memory. Intel Macs are not supported. See
   [Hardware support](#hardware-support).
 - **~20 GB free disk** for the first round (see [Disk budget](#disk-budget)).
 - Windows 10/11, Linux, or macOS.

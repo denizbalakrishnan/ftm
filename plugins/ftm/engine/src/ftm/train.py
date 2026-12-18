@@ -209,7 +209,12 @@ def load_history(pp: ProjectPaths, rnd: int) -> list[dict[str, Any]]:
     for n in range(1, rnd):
         t = read_json(pp.round_dir(n) / "telemetry.json")
         if isinstance(t, dict):
-            hist.append({"round": n, **t})
+            entry = {"round": n, **t}
+            if entry.get("max_row_tokens") is None:  # telemetry before it was recorded: the round's data stats
+                stats = (read_json(pp.round_dir(n) / "train_config.json", default={}) or {}).get("data_stats") or {}
+                if stats.get("max_tokens") and entry.get("seq_len"):
+                    entry["max_row_tokens"] = min(int(stats["max_tokens"]), int(entry["seq_len"]))
+            hist.append(entry)
     return hist
 
 
@@ -309,6 +314,10 @@ def _resolve_config(paths: Paths, project: Project, pp: ProjectPaths, rnd: int, 
     smoke = bool(args.get("smoke"))
     hw = detect(paths.home)
     cfg = cfg_dict(resolve_train_config(hw, load_history(pp, rnd), overrides, data_stats, smoke=smoke))
+    # what the run started with: later rounds judge VRAM headroom against it (profile.vram_need_fraction)
+    cfg["os"] = hw.get("os")
+    if hw.get("accelerator") == "cuda":
+        cfg["vram_free_mb"] = round(float(hw.get("usable_vram_gb") or 0.0) * 1024)
     if smoke:  # tiny model on CPU, fp32, no quantization
         cfg.update(base_model=args.get("model") or defaults.SMOKE_MODEL, base_revision=args.get("revision"),
                    device="cpu", method="lora", precision="fp32", gradient_checkpointing=False)
@@ -417,6 +426,12 @@ def fit_rows(conversations: list[Any], lengths: list[int], seq_len: int) -> tupl
     if len(keep) * 2 < len(conversations):
         return list(conversations), 0
     return keep, len(conversations) - len(keep)
+
+
+def max_row_tokens(lengths: list[int], seq_len: int, dropped: bool) -> int | None:
+    """Longest row a run processes: rows over seq_len are left out when `dropped`, else truncated to seq_len."""
+    kept = [n for n in lengths if n <= seq_len] if dropped else list(lengths)
+    return min(max(kept), seq_len) if kept else None
 
 
 def _train_once(ctx: Ctx, cfg: dict[str, Any], tokenizer: Any, conversations: list[list[dict[str, str]]],
@@ -622,6 +637,10 @@ def run(ctx: Ctx, paths: Paths, pp: ProjectPaths, rnd: int, args: dict[str, Any]
                "peak_alloc_mb": round(out["peak_alloc_mb"], 1) if out.get("peak_alloc_mb") else None,
                "load_seconds": round(out["load_seconds"], 1),
                "total_seconds": round(time.monotonic() - t_all, 1),
+               "os": cfg.get("os"), "vram_free_mb": cfg.get("vram_free_mb") if cfg["device"] == "cuda" else None,
+               # what drove activation memory: the longest row trained (no packing) and checkpointing
+               "max_row_tokens": max_row_tokens(lengths, int(cfg["seq_len"]), dropped=bool(n_dropped)),
+               "gradient_checkpointing": bool(cfg.get("gradient_checkpointing", True)),
                "gpu": torch.cuda.get_device_name(0) if cfg["device"] == "cuda" else None,
                "gpu_index": gpu_index if cfg["device"] == "cuda" else None,
                "compute_capability": f"{cc[0]}.{cc[1]}" if cc else None,

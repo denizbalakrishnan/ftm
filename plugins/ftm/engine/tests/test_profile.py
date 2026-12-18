@@ -8,10 +8,12 @@ from ftm.profile import (
     TrainConfig,
     data_seq_cap,
     last_telemetry,
+    measured_need,
     precision_for,
     resolve_train_config,
     tier_for,
     validate_overrides,
+    vram_need_fraction,
 )
 from ftm.util import FtmError
 
@@ -116,7 +118,8 @@ def test_oom_steps_down_and_keeps_reduced_seq():
 
 
 def test_middle_ratio_keeps_batch():
-    cfg = resolve_train_config(cuda(6.0, total_mb=8192), [tel(peak=6500, total=8192, batch=2, seq=2048)], {})
+    # need = 6500 MB + 0.4 GB context = 6.75 GB of 7.5 GB free: 90%, between step-up and step-down
+    cfg = resolve_train_config(cuda(7.5, total_mb=8192), [tel(peak=6500, total=8192, batch=2, seq=2048)], {})
     assert (cfg.batch_size, cfg.grad_accum) == (2, 8)
 
 
@@ -228,8 +231,8 @@ def test_data_seq_cap_uses_the_longest_row_not_p99():
 
 
 def test_step_up_compares_the_data_capped_seq_len():
-    # the GTX 1650 round-2 case: last run 64% VRAM at seq 768 (data-capped), same data length now
-    cfg = resolve_train_config(cuda(3.3), [tel(peak=2618, seq=768)], {}, {"p99_tokens": 682, "max_tokens": 698})
+    # last run at seq 768 (data-capped), same data length now, plenty free: the tier's seq 2048 must not block it
+    cfg = resolve_train_config(cuda(5.0), [tel(peak=2618, seq=768)], {}, {"p99_tokens": 682, "max_tokens": 698})
     assert cfg.seq_len == 768
     assert (cfg.batch_size, cfg.grad_accum) == (2, 8)
 
@@ -261,7 +264,7 @@ def test_batch1_over_budget_keeps_config_and_explains():
     hist = [tel(peak=7800, total=8192, batch=1, seq=2048)]
     cfg = resolve_train_config(cuda(6.0, total_mb=8192), hist, {}, {"max_tokens": 1900})
     assert (cfg.batch_size, cfg.grad_accum, cfg.seq_len) == (1, 16, 2048)
-    msg = next(r for r in cfg.reasons if "peaked" in r)
+    msg = next(r for r in cfg.reasons if "needed" in r)
     assert "lora_r" in msg and "VRAM" in msg and "1900" in msg and "batch 1 -> 1" not in msg
     # spill past 100% on the 4 GB tier at the minimum window
     cfg = resolve_train_config(cuda(3.3), [tel(peak=4300, seq=512)], {}, {"max_tokens": 400})
@@ -270,3 +273,100 @@ def test_batch1_over_budget_keeps_config_and_explains():
     # batch > 1 still halves the batch as before
     cfg = resolve_train_config(cuda(6.0, total_mb=8192), [tel(peak=7900, total=8192, batch=2, seq=2048)], {})
     assert any("batch 2 -> 1" in r for r in cfg.reasons)
+
+
+# ---- measured VRAM need (a GPU that also drives the display) ----------------------------------------------------
+def win(usable: float, total_mb: int = 4096) -> dict:
+    return {**cuda(usable, total_mb=total_mb), "os": "windows"}
+
+
+def run(rnd: int, peak: int, seq: int = 768, rows: int | None = 698, batch: int = 1, r: int = 16, **extra) -> dict:
+    """A clean QLoRA telemetry entry as train.load_history returns it."""
+    return {"round": rnd, **tel(peak=peak, seq=seq, batch=batch), "lora_r": r, "method": "qlora",
+            "precision": "fp16", "max_row_tokens": rows, **extra}
+
+
+# r001/r002 of the GTX 1650 run: batch 1, seq 768 (longest row 698), r16, fp16 storage, checkpointing on, no OOM
+GTX1650_HIST = [run(1, 2618), run(2, 2534)]
+GTX1650_DATA = {"p99_tokens": 684, "max_tokens": 698}
+
+
+def plan(tokens: int = 698, batch: int = 1, r: int = 16, precision: str = "fp16", gc: bool = True) -> dict:
+    return {"tokens": tokens, "batch_size": batch, "lora_r": r, "precision": precision, "gradient_checkpointing": gc}
+
+
+def test_measured_need_uses_the_closest_covering_clean_run():
+    m = measured_need(GTX1650_HIST, 4096, plan(), "windows")
+    assert m == {"peak_vram_mb": 2618, "round": 1, "need_gb": round(2618 / 1024 + 0.1, 2)}  # same size: max peak
+    assert measured_need(GTX1650_HIST, 4096, plan(), "linux")["need_gb"] == round(2618 / 1024 + 0.4, 2)
+    # a larger run in history (rank_up r32, or batch 2 when more was free) must not inflate the need
+    hist = GTX1650_HIST + [run(3, 2900, r=32), run(4, 3600, seq=1024, rows=1000, batch=2)]
+    assert measured_need(hist, 4096, plan(), "windows")["round"] == 1
+    # ... but it is the evidence for a plan that only it covers
+    assert measured_need(hist, 4096, plan(r=32), "windows")["peak_vram_mb"] == 2900
+    # the wrapped {"round", "telemetry"} form counts too
+    assert measured_need([{"round": 4, "telemetry": run(9, 2534)}], 4096, plan(512, r=8), None)["round"] == 4
+
+
+def test_measured_need_ignores_runs_that_do_not_cover_the_plan():
+    assert measured_need(GTX1650_HIST, 4096, plan(tokens=760), "windows") is None      # longer rows
+    assert measured_need(GTX1650_HIST, 4096, plan(batch=2), "windows") is None
+    assert measured_need(GTX1650_HIST, 4096, plan(r=32), "windows") is None
+    assert measured_need(GTX1650_HIST, 4096, plan(precision="fp32"), "windows") is None  # fp32 weights: +0.6 GB
+    assert measured_need(GTX1650_HIST, 4096, plan(gc=False), "windows") is None          # all activations kept
+    assert measured_need([run(1, 3000, gradient_checkpointing=False)], 4096, plan(gc=False), "windows")
+    assert measured_need(GTX1650_HIST, 8192, plan(), "windows") is None                  # another GPU size
+    # seq_len is only a ceiling: a run that saw 300-token rows says nothing about 700-token rows
+    assert measured_need([run(1, 2300, seq=2048, rows=300)], 4096, plan(), "windows") is None
+    # old telemetry without the longest row falls back to seq_len
+    assert measured_need([run(1, 2618, rows=None)], 4096, plan(), "windows")["round"] == 1
+    bad = [{**GTX1650_HIST[0], "oom_retries": 1}, {**GTX1650_HIST[0], "smoke": True},
+           {**GTX1650_HIST[0], "warnings": ["peak reserved VRAM exceeded the card: the driver spilled to ..."]},
+           {**GTX1650_HIST[0], "method": "lora"}, {**GTX1650_HIST[0], "device": "mps"},
+           {**GTX1650_HIST[0], "precision": None}, "junk"]
+    assert measured_need(bad, 4096, plan(), "windows") is None
+
+
+def test_display_gpu_below_first_run_minimum_trains_on_measured_need():
+    # the round-3 case: 2.6 GB free next to a 3440x1440 desktop; earlier runs here needed 2.56 GB + 0.1 context
+    cfg = resolve_train_config(win(2.6), GTX1650_HIST, {"learning_rate": 1e-4}, GTX1650_DATA)
+    assert (cfg.device, cfg.method, cfg.seq_len, cfg.batch_size, cfg.grad_accum, cfg.lora_r) == \
+        ("cuda", "qlora", 768, 1, 16, 16)
+    assert any("first-run minimum" in r and "r001 measured 2.66 GB" in r for r in cfg.reasons)
+    # tight budget: never step up to batch 2 (the old peak/total ratio said 64% and would have)
+    assert any(r.startswith("last run needed 92% of the VRAM free now (2.60 GB + 0.2 GB") and r.endswith(
+        "keeping batch 1") for r in cfg.reasons)
+
+
+def test_measured_need_still_refuses_when_too_little_is_free():
+    with pytest.raises(FtmError) as e:
+        resolve_train_config(win(2.3), GTX1650_HIST, {}, GTX1650_DATA)
+    assert e.value.code == "LOW_VRAM" and "measured by earlier runs" in e.value.message
+    assert "needs 2.46 GB" in e.value.message  # 2.66 GB need - 0.2 GB Windows slack
+    # Linux: no slack and a larger context estimate
+    with pytest.raises(FtmError) as e:
+        resolve_train_config(cuda(2.6), GTX1650_HIST, {}, GTX1650_DATA)
+    assert "needs 2.96 GB" in e.value.message
+    # never quote more than the first-run minimum, which admits any run by itself
+    with pytest.raises(FtmError) as e:
+        resolve_train_config(cuda(2.9), [run(1, 3000)], {}, GTX1650_DATA)
+    assert f"needs {defaults.MIN_CUDA_USABLE_VRAM_GB:.2f} GB (measured" in e.value.message
+    # no history: the first-run minimum applies as before
+    with pytest.raises(FtmError) as e:
+        resolve_train_config(win(2.9), [], {}, GTX1650_DATA)
+    assert e.value.message.endswith(f"needs {defaults.MIN_CUDA_USABLE_VRAM_GB:.2f} GB.")
+    # a planned run larger than any measured one is not admitted on that evidence, and the message says why
+    for overrides, data in (({"lora_r": 32}, GTX1650_DATA), ({"gradient_checkpointing": False}, GTX1650_DATA),
+                            ({"precision": "fp32"}, GTX1650_DATA), ({}, {"p99_tokens": 900, "max_tokens": 1000})):
+        with pytest.raises(FtmError) as e:
+            resolve_train_config(win(2.6), GTX1650_HIST, overrides, data)
+        assert "no earlier run on this GPU was at least this large" in e.value.message, overrides
+
+
+def test_vram_need_fraction_uses_the_free_vram():
+    t = {"peak_vram_mb": 2618, "vram_total_mb": 4096}
+    assert vram_need_fraction(t) == pytest.approx(2618 / 4096)          # old telemetry: peak / total
+    assert vram_need_fraction(t, 2.6, "windows") == pytest.approx((2618 / 1024 + 0.1) / 2.8)
+    t2 = {**t, "vram_free_mb": 2662, "os": "windows"}                  # new telemetry carries its own budget
+    assert vram_need_fraction(t2) == pytest.approx((2618 / 1024 + 0.1) / (2662 / 1024 + 0.2))
+    assert vram_need_fraction({"vram_total_mb": 4096}) is None

@@ -40,8 +40,8 @@ Then choose exactly one change. If you deviate from the suggestion, say why in o
 | Loss very low, golden quality fell or outputs parrot training phrasing | hyperparameter: `epochs` -1 (or `learning_rate` × 0.5) | "Less training reduces overfitting." |
 | Loss noisy or spiking, NaN, or quality unstable between rounds | hyperparameter: `learning_rate` × 0.5 | "A lower learning rate stabilises training." |
 | Many rows, varied task, quality plateaued with data changes | hyperparameter: `lora_r` ×2 (and `lora_alpha` ×2) | "More adapter capacity fits the task better." |
-| Peak VRAM < 70%, no OOM | hardware: `batch_size` ×2 with `grad_accum` ÷2 (same effective batch, faster) | "Larger batches use the GPU fully; same quality, faster rounds." |
-| OOM retries or peak VRAM > 92% | hardware: `batch_size` ÷2 (with `grad_accum` ×2); at batch 1, `lora_r` ÷2 (a smaller `seq_len` would cut training rows) | "Smaller memory footprint avoids OOM retries." |
+| VRAM headroom (feedback.md "VRAM headroom": need vs free) < 70%, no OOM | hardware: `batch_size` ×2 with `grad_accum` ÷2 (same effective batch, faster) | "Larger batches use the GPU fully; same quality, faster rounds." |
+| OOM retries or VRAM headroom > 92% | hardware: `batch_size` ÷2 (with `grad_accum` ×2); at batch 1, `lora_r` ÷2 (a smaller `seq_len` would cut training rows) | "Smaller memory footprint avoids OOM retries." |
 | Long inputs truncated (outputs miss content from the end of long inputs) | hardware: `seq_len` up if VRAM allows, else data: shorter inputs | "A longer window covers whole inputs." |
 | Rejected only by the speed rule | none of the above; the export already tries smaller quants. Tell the user; consider a lower `targets.min_tokens_per_sec` only in a new project | - |
 
@@ -63,8 +63,10 @@ the key and range.
 ## Hardware fitting
 
 The engine picks `seq_len`, `batch_size`, `grad_accum` and `lora_r` from usable VRAM, and adjusts
-them from the last run's telemetry: below 70% peak VRAM it may step the batch up; above 92% or
-after an OOM retry it halves the batch. At batch 1 above 92% it keeps the config and its
+them from the last run's telemetry: it compares the last run's need (peak + CUDA context) with
+the VRAM free now; below 70% it may step the batch up; above 92% or after an OOM retry it halves
+the batch. When `reasons` say "keeping batch", leave `batch_size` alone: the engine already
+judged it. At batch 1 above 92% it keeps the config and its
 `reasons` suggest `--change lora_r=<r/2>` or closing programs that use VRAM. On an OOM inside a
 run it halves the batch (or, at batch 1, `seq_len`, min 512) and retries up to twice. `seq_len`
 never exceeds the longest training row (rounded up to 256). Only override these when

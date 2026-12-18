@@ -216,6 +216,93 @@ def test_assess_low_vram_is_train_scoped():
     assert hwm.setup_blockers({"blockers": blockers}) == []
 
 
+WIN_COUNTERS = (
+    "1728\tdwm\t1575000000\n"           # desktop compositor, NVIDIA adapter
+    "20664\tDiscord\t126877696\n"
+    "20664\tDiscord\t1048576\n"         # same pid on a second adapter: summed
+    "99\tpython\t2400000000\n"          # excluded pid (ftm itself)
+    "garbage line\n"
+    "12\t\t5242880\n"                   # process exited: no name
+    "13\ttiny\t1000\n"                  # under 1 MB: dropped
+)
+
+
+def test_parse_gpu_process_memory():
+    users = hwm.parse_gpu_process_memory(WIN_COUNTERS, exclude_pids=(99,))
+    assert users == [{"pid": 1728, "name": "dwm", "mb": 1502}, {"pid": 20664, "name": "Discord", "mb": 122},
+                     {"pid": 12, "name": "pid 12", "mb": 5}]
+    assert hwm.parse_gpu_process_memory("") == []
+
+
+def test_vram_users_hint_names_the_desktop_compositor():
+    users = hwm.parse_gpu_process_memory(WIN_COUNTERS, exclude_pids=(99,))
+    hint = hwm.vram_users_hint(users)
+    assert "desktop compositor (dwm.exe) ~1502 MB" in hint and "Discord ~122 MB" in hint
+    assert "draws your screen" in hint and "sign out" in hint
+    plain = hwm.vram_users_hint([{"pid": 5, "name": "game", "mb": 900}])
+    assert "game ~900 MB" in plain and "compositor" not in plain
+    assert hwm.vram_users_hint([]) == ""
+
+
+def test_assess_low_vram_hint_uses_measured_users():
+    hw = base_hw(usable_vram_gb=0.5, vram_users=[{"pid": 1728, "name": "dwm", "mb": 1300}])
+    hw["gpu"] = dict(hw["gpu"], vram_total_mb=4096, vram_used_mb=3584)
+    _, blockers = hwm.assess(hw)
+    assert codes(blockers) == ["LOW_VRAM"]
+    assert "desktop compositor" in blockers[0]["hint"] and "games, browsers" not in blockers[0]["hint"]
+    assert blockers[0]["hint"].startswith("3.5 GB of VRAM is in use. Largest VRAM users: the Windows desktop ")
+    assert blockers[0]["hint"].endswith("Close them and run `ftm doctor` again.")
+    assert "first training run needs 3.0 GB" in blockers[0]["message"] and "ftm train" in blockers[0]["message"]
+
+
+def test_gpu_memory_users_linux_parses_compute_apps_of_that_gpu(monkeypatch):
+    monkeypatch.setattr(hwm.sys, "platform", "linux")
+    monkeypatch.setattr(hwm, "_nvidia_smi_path", lambda: "/usr/bin/nvidia-smi")
+
+    def fake(argv, timeout=0):
+        if argv[1].startswith("--query-gpu"):
+            return 0, "0, GPU-aaa\n1, GPU-bbb\n"
+        return 0, ("GPU-aaa, 4242, /usr/bin/ollama, 1800\nGPU-bbb, 99, /opt/game, x, 3000\n"
+                   "GPU-aaa, 77, [N/A], [N/A]\n")
+    monkeypatch.setattr(hwm, "_run", fake)
+    assert hwm.gpu_memory_users({"index": 0}) == [{"pid": 4242, "name": "ollama", "mb": 1800}]
+    assert hwm.gpu_memory_users({"index": 1}) == [{"pid": 99, "name": "game, x", "mb": 3000}]
+    monkeypatch.setattr(hwm, "_run", lambda argv, timeout=0: (1, "boom"))
+    assert hwm.gpu_memory_users({"index": 0}) == []
+
+
+WIN_RAW = ("A\t0x0_0x114ab\t1363148800\n"      # NVIDIA adapter, 1300 MB used
+           "A\t0x0_0x12538\t0\n"               # basic render driver
+           "A\t0x0_0x999\t400000000\n"         # an integrated GPU
+           "P\t1728\t0x0_0x114ab\tdwm\t1575000000\n"
+           "P\t1728\t0x0_0x999\tdwm\t300000000\n"
+           "P\t20664\t0x0_0x114ab\tDiscord\t126877696\n"
+           "P\tbad\t0x0_0x114ab\tx\t1\n")
+
+
+def test_windows_counters_keep_only_the_assessed_adapter():
+    lines = hwm.parse_windows_gpu_counters(WIN_RAW, gpu_used_mb=1300)
+    users = hwm.parse_gpu_process_memory(lines)
+    assert users == [{"pid": 1728, "name": "dwm", "mb": 1502}, {"pid": 20664, "name": "Discord", "mb": 121}]
+    # without nvidia-smi's figure: the busiest adapter
+    assert hwm.parse_windows_gpu_counters(WIN_RAW, None) == lines
+    assert hwm.parse_windows_gpu_counters("P\t1\tx\ty\t5\n", 100) == ""
+
+
+def test_running_ftm_jobs_are_labelled_not_blamed():
+    users = [{"pid": 4876, "name": "python", "mb": 2289}, {"pid": 1728, "name": "dwm", "mb": 1300}]
+    jobs = [{"id": "train-p-r003-x", "kind": "train", "pid": 4876, "launcher_pid": 30668, "status": "running"}]
+    labelled = hwm.label_ftm_jobs(users, jobs)
+    assert labelled[0]["name"] == "ftm train job train-p-r003-x" and labelled[0]["ftm_job"] == "train-p-r003-x"
+    hint = hwm.vram_users_hint(labelled)
+    assert "ftm job wait train-p-r003-x" in hint and "not another program" in hint
+    assert "desktop compositor" in hint  # dwm advice even when it is not the largest user
+    hw = base_hw(usable_vram_gb=0.4, vram_users=labelled)
+    hw["gpu"] = dict(hw["gpu"], vram_total_mb=4096, vram_used_mb=3686)
+    low = hwm.assess(hw)[1][0]
+    assert low["hint"].endswith("run `ftm doctor` again once the job ends.") and "Close them" not in low["hint"]
+
+
 def test_assess_small_gpu_hint():
     hw = base_hw(usable_vram_gb=1.9)
     hw["gpu"] = dict(hw["gpu"], vram_total_mb=2048, vram_used_mb=100)
@@ -359,6 +446,26 @@ def test_detect_no_torch_and_shape(tmp_path, monkeypatch):
     assert hw["disk_needed_gb"] == hwm.setup_disk_need_gb(False, False)
     assert isinstance(hw["warnings"], list) and isinstance(hw["blockers"], list)
     json.dumps(hw)  # envelope-serialisable
+
+
+def test_detect_names_vram_users_only_when_short(tmp_path, monkeypatch):
+    used = {"mb": 400}
+    monkeypatch.setattr(hwm, "os_name", lambda: "windows")
+    monkeypatch.setattr(hwm, "query_nvidia", lambda: ([{"name": "GPU", "vram_total_mb": 4096, "vram_used_mb": used["mb"],
+                                                         "driver_version": "610.88", "compute_capability": "7.5"}], None))
+    monkeypatch.setattr(hwm, "probe_ollama", lambda url, timeout=1: {"running": True, "version": "0.40.22",
+                                                                     "resident_vram_gb": 0.0, "resident_models": []})
+    monkeypatch.setattr(hwm, "is_apple_silicon", lambda: False)
+    monkeypatch.setattr(hwm, "gpu_memory_users", lambda gpu=None: pytest.fail("probed with enough VRAM free"))
+    hw = hwm.detect(tmp_path)
+    assert "vram_users" not in hw and "LOW_VRAM" not in codes(hw["blockers"])
+    used["mb"] = 3800
+    monkeypatch.setattr(hwm, "gpu_memory_users", lambda gpu=None: [{"pid": 1728, "name": "dwm", "mb": 1400}])
+    hw = hwm.detect(tmp_path)
+    assert hw["vram_users"] == [{"pid": 1728, "name": "dwm", "mb": 1400}]
+    low = next(b for b in hw["blockers"] if b["code"] == "LOW_VRAM")
+    assert "desktop compositor (dwm.exe) ~1400 MB" in low["hint"]
+    json.dumps(hw)
 
 
 def test_detect_mps(tmp_path, monkeypatch):
