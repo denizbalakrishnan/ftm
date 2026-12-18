@@ -123,11 +123,19 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
 | r000 | untuned Qwen3-1.7B (baseline) | 30% | 0.41 | 0.636 | - | champion |
 | r001 | first fine-tune, 275 rows, defaults | 62.5% | 0.81 | 0.868 | 92.5% | **accepted** |
 | r002 | +60 targeted rows on owner attribution | 60% | 0.70 | 0.810 | 57.5% | rejected: checks fell below the champion's |
+| r003 | learning rate halved (2e-4 → 1e-4), champion's data | 50% | 0.63 | 0.767 | 32.5% | rejected: under-trained, over-extracted |
+| r004 | +80 rows teaching what is *not* an action item (ideas, tentative, declined, FYI, tool names) | 62.5% | 0.76 | 0.841 | 58.8% | **accepted** (new champion) |
 
-- Training: QLoRA r16, seq 768 (fitted to the longest row), batch 1 × 16; 44-53 min per round at
-  ~73 s/step, peak 2.6 / 4 GB VRAM. Export: Q8_0, fully on GPU, ~70-86 tokens/s in Ollama.
+- Training: QLoRA r16, seq 768 (fitted to the longest row), batch 1 × 16; 44-57 min per round at
+  ~73 s/step, peak 2.6 / 4 GB VRAM. The same GPU also drives a 3440×1440 desktop, so only
+  2.6-3.1 GB was free; rounds 3-4 trained there at full speed on the need measured by earlier runs. Export: Q8_0, fully on GPU, ~70-86 tokens/s in Ollama.
 - Round 2 shows the guard rails: the judges slightly preferred it, but it regressed on a
   deterministic check, so the champion stayed and the candidate's Ollama model was removed.
+- Rounds 3-4 show the loop correcting itself: halving the learning rate lost to the champion on
+  every measure; the failure analysis then showed most owner-check failures were *extra*
+  items (ideas and tentative remarks turned into tasks), the next data round targeted exactly
+  that, and the judges preferred the result head to head. `feedback.md` now reports that
+  failure shape by itself.
 - Checked in a real Claude Code session: the plugin loads (3 skills, 2 agents, 4 MCP tools), the
   MCP `ask` tool answers through the champion, and `rate_output` feeds the next round's feedback.
 - Not yet tested on real hardware: Linux, macOS/Apple Silicon and GPUs above 4 GB (their code
