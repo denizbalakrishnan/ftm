@@ -16,6 +16,7 @@ ENGINE_SRC = Path(__file__).resolve().parent.parent  # .../engine/src
 ENGINE_DIR = ENGINE_SRC.parent  # .../engine
 PLUGIN_ROOT = ENGINE_DIR.parent  # .../plugins/ftm
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$")
+GOLDEN_EXT_TAG_RE = re.compile(r"^ext[0-9]+$")  # golden extension sets: data/golden_<tag>.jsonl
 
 
 def load_config() -> dict:
@@ -85,6 +86,13 @@ def validate_name(name: str) -> str:
     return name
 
 
+def validate_golden_tag(tag: str) -> str:
+    if not GOLDEN_EXT_TAG_RE.match(tag or ""):
+        raise FtmError("BAD_TAG", f"Invalid golden extension tag {tag!r}",
+                       hint="Use ext1, ext2, ... (`ext` followed by digits).")
+    return tag
+
+
 def round_name(n: int) -> str:
     return f"r{int(n):03d}"
 
@@ -121,6 +129,29 @@ class ProjectPaths:
     @property
     def golden_lock(self) -> Path:
         return self.data / "golden.lock.json"
+
+    def golden_ext(self, tag: str) -> Path:
+        """An exam extension (kept outside data/real|synthetic|feedback, so never training data)."""
+        return self.data / f"golden_{validate_golden_tag(tag)}.jsonl"
+
+    def golden_ext_lock(self, tag: str) -> Path:
+        return self.data / f"golden_{validate_golden_tag(tag)}.lock.json"
+
+    def golden_ext_tags(self) -> list[str]:
+        """Tags of the locked extensions, in numeric order (ext2 before ext10)."""
+        if not self.data.is_dir():
+            return []
+        tags = [p.name[len("golden_"):-len(".lock.json")] for p in self.data.glob("golden_*.lock.json")]
+        return sorted((t for t in tags if GOLDEN_EXT_TAG_RE.match(t)), key=lambda t: (int(t[3:]), t))
+
+    def golden_ext_orphan_tags(self) -> list[str]:
+        """Tags of extension files (data/golden_<tag>.jsonl) whose lock is missing: a tampered exam."""
+        if not self.data.is_dir():
+            return []
+        locked = set(self.golden_ext_tags())
+        tags = [p.name[len("golden_"):-len(".jsonl")] for p in self.data.glob("golden_*.jsonl")]
+        return sorted((t for t in tags if GOLDEN_EXT_TAG_RE.match(t) and t not in locked),
+                      key=lambda t: (int(t[3:]), t))
 
     @property
     def rounds(self) -> Path:

@@ -94,7 +94,9 @@ class Project:
         self.last_job = last_job
 
     def end_job(self, kind: str, ok: bool, detail: str = "", error: dict[str, Any] | None = None,
-                job_id: str | None = None) -> None:
+                job_id: str | None = None, other_round: int | None = None) -> None:
+        """`other_round`: the job ran for another round (champion re-eval); a failure is reported but never
+        counts toward this round's failure streak, so it cannot pause the loop or replace resume_state."""
         _, done = JOB_STATES[kind]
         if ok:
             self.set_state(done, f"{kind} job done {detail}".strip())
@@ -102,15 +104,17 @@ class Project:
         else:
             back = self.pre_job_state or "spec"
             self.set_state(back, f"{kind} job failed {detail}".strip())
-            self._record_failure(kind, back, error or {}, job_id or self.active_job)
+            self._record_failure(kind, back, error or {}, job_id or self.active_job, other_round)
         self.active_job = None
         self.pre_job_state = None
 
-    def _record_failure(self, kind: str, back: str, error: dict[str, Any], job_id: str | None) -> None:
+    def _record_failure(self, kind: str, back: str, error: dict[str, Any], job_id: str | None,
+                        other_round: int | None = None) -> None:
         code = str(error.get("code") or "FAILED")
-        self.last_job = {"id": job_id, "kind": kind, "round": self.round, "code": code,
-                         "message": error.get("message") or "", "hint": error.get("hint") or "", "ts": now_iso()}
-        if code in NOT_FAILURES:
+        self.last_job = {"id": job_id, "kind": kind, "round": self.round if other_round is None else other_round,
+                         "code": code, "message": error.get("message") or "", "hint": error.get("hint") or "",
+                         "ts": now_iso()}
+        if code in NOT_FAILURES or other_round is not None:
             return
         s = self.failure_streak or {}
         same = s.get("kind") == kind and s.get("round") == self.round

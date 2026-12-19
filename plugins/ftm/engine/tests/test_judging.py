@@ -106,6 +106,23 @@ def test_pairwise_packets_are_seeded_and_map_back(tmp_path):
     assert {k: v["A"] for k, v in key1.items()} != {k: v["A"] for k, v in key3.items()}
 
 
+def test_make_packets_refuses_a_champion_evaluated_on_another_exam(tmp_path):
+    from ftm.util import write_json
+    _, pp, _ = make_project(tmp_path, round=1, champion_round=0)
+    write_outputs(pp, 0, [out_row(i) for i in range(3)])
+    write_outputs(pp, 1, [out_row(i) for i in range(3)] + [{**out_row(9), "id": "x000", "golden_set": "ext1"}])
+    s1 = read_json(pp.round_dir(1) / "eval" / "summary.json")
+    write_json(pp.round_dir(1) / "eval" / "summary.json", {**s1, "golden_versions": {"core": None, "ext1": "e" * 64}})
+    with pytest.raises(FtmError) as e:
+        make_packets(pp, spec(), 1)
+    assert e.value.code == "GOLDEN_MISMATCH" and "re-judge" in e.value.hint  # no ext lock here: round 1 is off
+    assert not (pp.round_dir(1) / "judge" / "key.json").exists()
+    # same exam on both sides: a missing champion output keeps the single-output behaviour
+    write_json(pp.round_dir(0) / "eval" / "summary.json",
+               {**read_json(pp.round_dir(0) / "eval" / "summary.json"), "golden_versions": {"core": None, "ext1": "e" * 64}})
+    assert make_packets(pp, spec(), 1)["missing_champion_outputs"] == ["x000"]
+
+
 def test_item_missing_from_champion_gets_single_output(tmp_path):
     _, pp, _ = make_project(tmp_path, round=1, champion_round=0)
     write_outputs(pp, 0, [out_row(0)])

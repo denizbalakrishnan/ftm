@@ -92,6 +92,7 @@ GOLDEN_REAL_SHARE = 0.7
 MIN_TRAIN_ROWS = 50
 RECOMMENDED_TRAIN_ROWS = 300
 NEAR_GOLDEN_JACCARD = 0.6
+NEAR_GOLDEN_WARN_JACCARD = 0.4  # extend-golden lists pairs from here up as warnings (refuses at NEAR_GOLDEN_JACCARD)
 NGRAM = 5
 APPROX_CHARS_PER_TOKEN = 3.5  # token estimate when no tokenizer is available (data manifest)
 JUDGE_BATCH_SIZE = 10

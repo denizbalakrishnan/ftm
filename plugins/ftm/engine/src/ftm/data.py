@@ -1,8 +1,8 @@
 """Data records, import, golden set and per-round training data (ARCHITECTURE §8).
 
 Pure helpers (`normalize_record`, `dedupe_key`, `jaccard`, `select_golden`, ...) are separated
-from the I/O entry points (`add_data`, `freeze_golden`, `load_golden`, `build_round_data`,
-`data_stats`), which all take a `ProjectPaths` and return plain dicts.
+from the I/O entry points (`add_data`, `freeze_golden`, `extend_golden`, `load_golden`,
+`build_round_data`, `data_stats`), which all take a `ProjectPaths` and return plain dicts.
 """
 
 from __future__ import annotations
@@ -439,15 +439,16 @@ def add_data(pp: ProjectPaths, spec: Spec | None, src: Path | str, source: str,
     files, skipped = _collect_input_files(src)
 
     existing_rows, _ = _load_data_rows(pp)
-    golden_rows = read_jsonl(pp.golden) if pp.golden.exists() else []
+    golden_rows = read_golden_rows(pp)  # core and extension items
     key_owner: dict[str, str] = {}
     ids: set[str] = set()
     for r in existing_rows:
         key_owner.setdefault(dedupe_key(r["messages"]), r["id"])
         ids.add(r["id"])
     for g in golden_rows:
-        if isinstance(g, dict) and isinstance(g.get("messages"), list):
-            key_owner[dedupe_key(g["messages"])] = f"golden:{g.get('id')}"
+        if isinstance(g.get("messages"), list):
+            where = "" if g.get("golden_set") == "core" else f"{g.get('golden_set')}:"
+            key_owner[dedupe_key(g["messages"])] = f"golden:{where}{g.get('id')}"
             ids.add(str(g.get("id")))
 
     prefix = ID_PREFIX[source]
@@ -532,10 +533,22 @@ def add_data(pp: ProjectPaths, spec: Spec | None, src: Path | str, source: str,
 # =====================================================================================
 # golden
 # =====================================================================================
+def _ext_problem(pp: ProjectPaths, tag: str, lock: dict[str, Any], core_sha: str | None) -> str | None:
+    """Why extension `tag` cannot be used, or None when its file matches its lock and the core it was built on."""
+    path = pp.golden_ext(tag)
+    if not path.exists():
+        return f"{path.name} is missing but its lock exists"
+    if sha256_file(path) != lock.get("sha256"):
+        return f"{path.name} was modified after it was frozen"
+    if lock.get("parent_golden_sha256") != core_sha:
+        return f"{path.name} was built on a different core golden set (the core was re-frozen since)"
+    return None
+
+
 def golden_status(pp: ProjectPaths) -> dict[str, Any]:
     lock = read_json(pp.golden_lock)
     if not lock:
-        return {"frozen": False, "intact": None, "count": 0}
+        return {"frozen": False, "intact": None, "count": 0, "extensions": []}
     status = {"frozen": True, "count": lock.get("count", 0), "by_source": lock.get("by_source", {}),
               "frozen_at": lock.get("frozen_at"), "intact": False}
     if pp.golden.exists() and sha256_file(pp.golden) == lock.get("sha256"):
@@ -543,16 +556,129 @@ def golden_status(pp: ProjectPaths) -> dict[str, Any]:
     else:
         status["problem"] = "golden.jsonl is missing" if not pp.golden.exists() else \
             "golden.jsonl was modified after it was frozen"
+    exts = []
+    for tag in pp.golden_ext_tags():
+        elock = read_json(pp.golden_ext_lock(tag)) or {}
+        entry: dict[str, Any] = {"tag": tag, "count": elock.get("count", 0), "intact": True}
+        problem = _ext_problem(pp, tag, elock, lock.get("sha256"))
+        if problem:
+            entry.update(intact=False, problem=problem)
+            if status["intact"]:  # the core's own problem is reported first
+                status["intact"] = False
+                status["problem"] = problem
+        exts.append(entry)
+    for tag in pp.golden_ext_orphan_tags():  # a deleted lock must not make an extension vanish
+        problem = _orphan_problem(pp, tag)
+        exts.append({"tag": tag, "count": _count_lines(pp.golden_ext(tag)), "intact": False, "problem": problem})
+        if status["intact"]:
+            status["intact"] = False
+            status["problem"] = problem
+    status["extensions"] = sorted(exts, key=lambda e: (int(e["tag"][3:]), e["tag"]))
     return status
 
 
-def load_golden(pp: ProjectPaths) -> list[dict[str, Any]]:
-    """The frozen eval set, verified against its lock (any edit is refused: anti-Goodhart)."""
+def _orphan_problem(pp: ProjectPaths, tag: str) -> str:
+    return f"{pp.golden_ext(tag).name} has no lock ({pp.golden_ext_lock(tag).name} is missing)"
+
+
+def _count_lines(path: Path) -> int:
+    try:
+        return len(read_jsonl(path))
+    except (FtmError, OSError):
+        return 0
+
+
+def _ext_rows_as_stored(pp: ProjectPaths) -> list[dict[str, Any]]:
+    """Rows of every extension file, locked or not, unverified: only to keep exam items out of training."""
+    rows: list[dict[str, Any]] = []
+    for tag in sorted(set(pp.golden_ext_tags()) | set(pp.golden_ext_orphan_tags()), key=lambda t: (int(t[3:]), t)):
+        try:
+            rows += [{**g, "golden_set": tag} for g in read_jsonl(pp.golden_ext(tag)) if _row_shaped(g)]
+        except (FtmError, OSError):
+            continue
+    return rows
+
+
+def _row_shaped(g: Any) -> bool:
+    msgs = g.get("messages") if isinstance(g, dict) else None
+    return isinstance(msgs, list) and all(isinstance(m, dict) and isinstance(m.get("content"), str) for m in msgs)
+
+
+def golden_versions(pp: ProjectPaths) -> dict[str, str | None]:
+    """{"core": sha256, "<tag>": sha256, ...} of the exam as locked now (what an eval runs on)."""
+    lock = read_json(pp.golden_lock) or {}
+    out: dict[str, str | None] = {"core": lock.get("sha256")}
+    for tag in pp.golden_ext_tags():
+        out[tag] = (read_json(pp.golden_ext_lock(tag)) or {}).get("sha256")
+    return out
+
+
+def eval_golden_versions(pp: ProjectPaths, round: int, summary: dict[str, Any] | None) -> dict[str, Any]:
+    """The exam an eval summary was made on. A summary from before extensions counts as core-only: the
+    core sha of its round's data manifest, else the current core lock."""
+    versions = (summary or {}).get("golden_versions")
+    if isinstance(versions, dict) and versions:
+        return dict(versions)
+    manifest = read_json(pp.round_dir(round) / "data_manifest.json", default={}) or {}
+    core = manifest.get("golden_sha256") or (read_json(pp.golden_lock) or {}).get("sha256")
+    return {"core": core}
+
+
+def eval_summary(pp: ProjectPaths, round: int) -> dict[str, Any]:
+    return read_json(pp.round_dir(round) / "eval" / "summary.json", default={}) or {}
+
+
+def assert_same_exam(pp: ProjectPaths, round: int, champion_round: int) -> None:
+    """Refuse (GOLDEN_MISMATCH) to compare two rounds evaluated on different golden sets."""
+    cand = eval_golden_versions(pp, round, eval_summary(pp, round))
+    champ = eval_golden_versions(pp, champion_round, eval_summary(pp, champion_round))
+    if cand == champ:
+        return
+    now = golden_versions(pp)
+    if cand == now:
+        steps = ["run `ftm eval --champion` (re-evaluates the champion on the current exam, keeping its old "
+                 "eval as eval.prev-*)",
+                 "then re-judge this round (`ftm judge packet`, the judges, `ftm judge record`) and decide again"]
+    else:
+        # `ftm eval` cannot redo the candidate in this state: compare it with the champion's eval on its exam
+        cdir = pp.round_dir(champion_round)
+        steps = [f"round {round} was evaluated on an older exam and cannot be re-evaluated in this state",
+                 f"move {cdir / 'eval'} aside and rename the {cdir.name}/eval.prev-* directory whose summary.json "
+                 f"has the same golden_versions as round {round} back to eval",
+                 "re-judge if the packets were built on the other eval, decide this round, then run "
+                 "`ftm eval --champion`"]
+    raise FtmError("GOLDEN_MISMATCH",
+                   f"Round {round} and champion round {champion_round} were evaluated on different golden sets "
+                   f"({_exam(cand)} vs {_exam(champ)}); their scores are not comparable.",
+                   hint="Compare only evals with the same golden_versions: " + "; ".join(steps) + ".",
+                   next_actions=["ftm eval --champion"] if cand == now else [])
+
+
+def _exam(versions: dict[str, Any]) -> str:
+    return ", ".join(f"{k} {str(v or '?')[:8]}" for k, v in versions.items())
+
+
+def load_golden(pp: ProjectPaths, golden_set: str = "all") -> list[dict[str, Any]]:
+    """The frozen eval set, verified against its locks (any edit is refused: anti-Goodhart).
+
+    `golden_set` is "all" (core rows, then each extension's), "core" or an extension tag. Every row
+    gets `golden_set`: "core" or its tag.
+    """
     lock = read_json(pp.golden_lock)
     if not lock:
         raise FtmError("NO_GOLDEN", "The golden eval set has not been frozen yet.",
                        hint="Add data, then run `ftm data freeze-golden`.",
                        next_actions=["ftm data freeze-golden"])
+    tags = pp.golden_ext_tags()
+    for tag in pp.golden_ext_orphan_tags():
+        if golden_set in ("all", tag):
+            raise FtmError("GOLDEN_TAMPERED", f"Golden extension {tag}: {_orphan_problem(pp, tag)}.",
+                           hint=f"Restore {pp.golden_ext_lock(tag).name} from a backup. To retire the extension "
+                                f"on purpose, move {pp.golden_ext(tag).name} out of data/ too (rounds evaluated "
+                                "with it become incomparable).")
+    if golden_set not in ("all", "core") and golden_set not in tags:
+        raise FtmError("BAD_GOLDEN_SET", f"Unknown golden set {golden_set!r}",
+                       hint=f"Use all, core or one of the extension tags: {', '.join(tags) or '(none yet)'}.")
     if not pp.golden.exists():
         raise FtmError("GOLDEN_TAMPERED", f"{pp.golden} is missing but its lock exists.",
                        hint="Restore golden.jsonl from a backup, or re-freeze with "
@@ -564,7 +690,204 @@ def load_golden(pp: ProjectPaths) -> list[dict[str, Any]]:
                        hint="The eval set must never be edited, or scores stop meaning anything. Restore "
                             "the frozen file, or re-freeze with `ftm data freeze-golden --force` "
                             "(earlier rounds become incomparable).")
-    return read_jsonl(pp.golden)
+    rows: list[dict[str, Any]] = []
+    if golden_set in ("all", "core"):
+        rows += [{**g, "golden_set": "core"} for g in read_jsonl(pp.golden) if isinstance(g, dict)]
+    for tag in tags:
+        if golden_set not in ("all", tag):
+            continue
+        problem = _ext_problem(pp, tag, read_json(pp.golden_ext_lock(tag)) or {}, lock.get("sha256"))
+        if problem:
+            raise FtmError("GOLDEN_TAMPERED", f"Golden extension {tag}: {problem}.",
+                           hint=f"Restore {pp.golden_ext(tag).name} from a backup. If it is unusable, move it and "
+                                f"{pp.golden_ext_lock(tag).name} out of data/ (rounds evaluated with it become "
+                                "incomparable) and add the items again under a new tag.")
+        rows += [{**g, "golden_set": tag} for g in read_jsonl(pp.golden_ext(tag)) if isinstance(g, dict)]
+    return rows
+
+
+def read_golden_rows(pp: ProjectPaths) -> list[dict[str, Any]]:
+    """Every exam item (core, then extensions) for redaction and display: verified when possible, else
+    read as stored. Never use it for scoring; `load_golden` refuses tampered files."""
+    try:
+        return load_golden(pp)
+    except FtmError:
+        pass
+    try:
+        rows = [{**g, "golden_set": "core"} for g in read_jsonl(pp.golden) if isinstance(g, dict)]
+    except (FtmError, OSError):
+        rows = []
+    return rows + _ext_rows_as_stored(pp)
+
+
+def _golden_ids(pp: ProjectPaths, golden: list[dict[str, Any]]) -> set[str]:
+    """Ids of every exam item: from the locks, the rows and every extension file (even one without lock)."""
+    ids = set((read_json(pp.golden_lock) or {}).get("ids") or [])
+    for tag in pp.golden_ext_tags():
+        ids |= set((read_json(pp.golden_ext_lock(tag)) or {}).get("ids") or [])
+    return ids | {str(g.get("id")) for g in golden + _ext_rows_as_stored(pp)}
+
+
+def _trained_rows(pp: ProjectPaths, skip_keys: set[str]) -> list[tuple[str, dict[str, Any]]]:
+    """(label, row) of every built rounds/rNNN/train.jsonl, minus inputs in `skip_keys` and `#repN` copies:
+    a trained model has seen these rows even if they were removed from data/ since."""
+    out: list[tuple[str, dict[str, Any]]] = []
+    seen = set(skip_keys)
+    if not pp.rounds.is_dir():
+        return out
+    for path in sorted(pp.rounds.glob("r[0-9][0-9][0-9]/train.jsonl")):
+        try:
+            rows = read_jsonl(path)
+        except (FtmError, OSError):
+            continue
+        for r in rows:
+            if not _row_shaped(r) or "#rep" in str(r.get("id")):
+                continue
+            key = dedupe_key(r["messages"])
+            if key not in seen:
+                seen.add(key)
+                out.append((f"trained {path.parent.name}/train.jsonl", r))
+    return out
+
+
+def _listing(items: list[str], n: int = 10) -> str:
+    return "; ".join(items[:n]) + (f"; ... and {len(items) - n} more" if len(items) > n else "")
+
+
+def extend_golden(pp: ProjectPaths, spec: Spec | None, src: Path | str, tag: str, dry_run: bool = False,
+                  provenance: str | None = None) -> dict[str, Any]:
+    """Add exam items as a separately locked extension `data/golden_<tag>.jsonl` (+ `.lock.json`).
+
+    golden.jsonl and its lock are never touched. Each row is {id, messages: [system?, user, assistant],
+    source: real|synthetic, meta?}; its answer must satisfy the spec. Refuses invalid rows, ids or inputs
+    that already exist (pool rows of every source and file, usage corrections, rows of every built
+    train.jsonl, core golden, other extensions, the file itself) and near-copies (word-n-gram Jaccard >= NEAR_GOLDEN_JACCARD) of any of them; pairs from
+    NEAR_GOLDEN_WARN_JACCARD up are reported as warnings.
+    """
+    from .paths import validate_golden_tag
+    validate_golden_tag(tag)
+    if not read_json(pp.golden_lock):
+        raise FtmError("NO_GOLDEN", "The core golden set is not frozen yet, so there is nothing to extend.",
+                       hint="Freeze it first with `ftm data freeze-golden`.", next_actions=["ftm data freeze-golden"])
+    status = golden_status(pp)
+    if not status["intact"]:
+        raise FtmError("GOLDEN_TAMPERED", f"The golden set is not intact: {status.get('problem')}.",
+                       hint="Restore the frozen files before extending the exam.")
+    if pp.golden_ext_lock(tag).exists() or pp.golden_ext(tag).exists():
+        raise FtmError("GOLDEN_EXT_EXISTS", f"Golden extension {tag} already exists.",
+                       hint="Extensions are frozen like the core set; use the next free tag (e.g. "
+                            f"ext{max([int(t[3:]) for t in pp.golden_ext_tags()] + [0]) + 1}).")
+    src = Path(src)
+    if not src.is_file():
+        raise FtmError("NO_DATA_FILES", f"Extension file not found: {src}",
+                       hint="Pass a JSONL file with one exam item per line.")
+
+    problems: list[str] = []
+    new: list[dict[str, Any]] = []
+    for line, obj in _read_input_file(src):
+        where = f"line {line}"
+        if isinstance(obj, str):
+            problems.append(f"{where}: {obj}")
+            continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("messages"), list):
+            problems.append(f"{where}: needs {{id, messages, source}}")
+            continue
+        source = obj.get("source")
+        if source not in GOLDEN_SOURCES:
+            problems.append(f"{where}: source must be real or synthetic, got {source!r}")
+            continue
+        rec = normalize_record(obj, source)
+        if isinstance(rec, str):
+            problems.append(f"{where}: {rec}")
+            continue
+        if rec["id"] is None:
+            problems.append(f"{where}: missing or malformed id")
+            continue
+        roles = [m["role"] for m in rec["messages"]]
+        if roles not in (["user", "assistant"], ["system", "user", "assistant"]):
+            problems.append(f"{where} ({rec['id']}): messages must be [system?, user, assistant]")
+            continue
+        bad = target_problems(rec, spec)
+        if bad:
+            problems.append(f"{where} ({rec['id']}): the answer does not satisfy the spec ({bad})")
+            continue
+        rec["_line"] = line
+        new.append(rec)
+    if problems or not new:
+        raise FtmError("BAD_GOLDEN_EXT",
+                       f"{len(problems)} invalid row(s) in {src.name}: {_listing(problems)}" if problems
+                       else f"{src.name} contains no exam items.",
+                       hint='Each line: {"id": "...", "messages": [{"role": "user", ...}, {"role": "assistant", '
+                            '...}], "source": "real" | "synthetic"}; the answer must pass the spec. Nothing was written.')
+
+    pool, _ = _load_data_rows(pp)  # every source and file, rejected rounds' synthetic rows included
+    corrections, _ = usage_corrections(pp)  # MCP corrections go into train.jsonl too
+    core = load_golden(pp, "core")
+    others = [g for g in load_golden(pp) if g["golden_set"] != "core"]
+    existing: list[tuple[str, dict[str, Any]]] = (
+        [(f"pool {r['_file']}", r) for r in pool] + [("usage correction", r) for r in corrections]
+        + [("golden core", g) for g in core] + [(f"golden {g['golden_set']}", g) for g in others])
+    existing += _trained_rows(pp, {dedupe_key(r["messages"]) for _, r in existing if isinstance(r.get("messages"), list)})
+    owner_id: dict[str, str] = {}
+    owner_key: dict[str, str] = {}
+    for label, r in existing:
+        owner_id.setdefault(str(r.get("id")), label)
+        if isinstance(r.get("messages"), list):
+            owner_key.setdefault(dedupe_key(r["messages"]), f"{label}:{r.get('id')}")
+    for i in (read_json(pp.golden_lock) or {}).get("ids") or []:
+        owner_id.setdefault(str(i), "golden core")
+    conflicts: list[str] = []
+    for r in new:
+        rid, key = r["id"], dedupe_key(r["messages"])
+        if rid in owner_id:
+            conflicts.append(f"{rid}: id already used ({owner_id[rid]})")
+        if key in owner_key:
+            conflicts.append(f"{rid}: same input as {owner_key[key]}")
+        owner_id.setdefault(rid, f"golden {tag}")
+        owner_key.setdefault(key, f"golden {tag}:{rid}")
+
+    # Reverse near-copy check: index the NEW items and score everything that exists against them, as
+    # `ftm data build` will score every pool row against the exam.
+    index = _GoldenIndex(new)
+    near: list[dict[str, Any]] = []
+    for label, r in existing:
+        sim, i = index.max_similarity(user_text(r.get("messages") or []))
+        if i is not None and sim >= defaults.NEAR_GOLDEN_WARN_JACCARD:
+            near.append({"id": new[i]["id"], "other_id": r.get("id"), "other": label, "jaccard": builtins.round(sim, 3)})
+    near.sort(key=lambda p: (-p["jaccard"], str(p["id"]), str(p["other_id"])))
+    blocking = [p for p in near if p["jaccard"] >= defaults.NEAR_GOLDEN_JACCARD]
+    conflicts += [f"{p['id']}: near-copy of {p['other']}:{p['other_id']} (jaccard {p['jaccard']})" for p in blocking]
+    if conflicts:
+        raise FtmError("GOLDEN_EXT_CONFLICT",
+                       f"{len(conflicts)} conflict(s) with existing data in {src.name}: {_listing(conflicts)}",
+                       hint="Exam items must be new: write them blind (never from training rows) and drop or "
+                            f"rewrite the listed ones. Inputs at Jaccard >= {defaults.NEAR_GOLDEN_JACCARD} to any "
+                            "existing row are refused. Nothing was written.")
+
+    warnings = [f"{p['id']} resembles {p['other']}:{p['other_id']} (jaccard {p['jaccard']})"
+                for p in near if p["jaccard"] < defaults.NEAR_GOLDEN_JACCARD]
+    by_source = dict(Counter(r["source"] for r in new))
+    if not by_source.get("real"):
+        warnings.append("The extension has no real items: it measures synthetic inputs only.")
+    report: dict[str, Any] = {
+        "tag": tag, "count": len(new), "by_source": by_source, "dry_run": dry_run,
+        "near_pairs": [p for p in near if p["jaccard"] < defaults.NEAR_GOLDEN_JACCARD],
+        "warnings": warnings, "golden": str(pp.golden_ext(tag)), "lock": str(pp.golden_ext_lock(tag)),
+        "parent_golden_sha256": (read_json(pp.golden_lock) or {}).get("sha256"),
+    }
+    if dry_run:
+        return report
+    write_jsonl(pp.golden_ext(tag), [_public(r) for r in new])
+    lock = {
+        "tag": tag, "sha256": sha256_file(pp.golden_ext(tag)), "count": len(new),
+        "ids": [r["id"] for r in new], "dedupe_keys": sorted({dedupe_key(r["messages"]) for r in new}),
+        "by_source": by_source, "parent_golden_sha256": report["parent_golden_sha256"],
+        "frozen_at": now_iso(), "provenance": provenance,
+    }
+    write_json(pp.golden_ext_lock(tag), lock)
+    report["sha256"] = lock["sha256"]
+    report["golden_versions"] = golden_versions(pp)
+    return report
 
 
 def freeze_golden(pp: ProjectPaths, spec: Spec | None, size: int | None = None, seed: int = defaults.SEED,
@@ -581,6 +904,10 @@ def freeze_golden(pp: ProjectPaths, spec: Spec | None, size: int | None = None, 
                             "earlier rounds' metrics then become incomparable.")
     if pp.golden_lock.exists() and force:
         warnings.append("Re-froze the golden set: metrics of earlier rounds are not comparable with new ones.")
+        if pp.golden_ext_tags():
+            warnings.append(f"Golden extensions {', '.join(pp.golden_ext_tags())} were built on the previous core "
+                            "and are refused until you move them out of data/ (re-add their items with "
+                            "`ftm data extend-golden` under a new tag).")
     target = size if size is not None else defaults.GOLDEN_SIZE
     if target < 1:
         raise FtmError("BAD_SIZE", f"Golden size must be positive, got {target}", hint="Omit --size for the default.")
@@ -807,9 +1134,9 @@ def build_round_data(pp: ProjectPaths, spec: Spec, round: int,
     if not isinstance(round, int) or round < 1:
         raise FtmError("BAD_ROUND", f"Training data is built for rounds >= 1, got {round!r}",
                        hint="Round 0 is the untuned baseline (`ftm baseline`); build data for round 1+.")
-    golden = load_golden(pp)
+    golden = load_golden(pp)  # core + extensions: no training row may copy any exam item
     lock = read_json(pp.golden_lock) or {}
-    golden_ids = set(lock.get("ids") or []) | {str(g.get("id")) for g in golden}
+    golden_ids = _golden_ids(pp, golden)
     kept, dropped = _assemble_pool(pp, spec, golden, golden_ids)
     if not kept:
         raise FtmError("NO_TRAIN_DATA", "No training rows remain after removing golden, duplicate and "
@@ -868,6 +1195,7 @@ def build_round_data(pp: ProjectPaths, spec: Spec, round: int,
         "sha256": sha256_file(train_path),
         "golden_sha256": lock.get("sha256"),
         "golden_count": len(golden),
+        "golden_versions": golden_versions(pp),
         "token_estimate": {
             "method": "tokenizer" if approx_tokens_fn else f"chars/{defaults.APPROX_CHARS_PER_TOKEN}",
             "p50": percentile(lengths, 50), "p99": percentile(lengths, 99), "max": max(lengths),
@@ -895,10 +1223,10 @@ def data_stats(pp: ProjectPaths) -> dict[str, Any]:
     gstatus = golden_status(pp)
     golden: list[dict[str, Any]] = []
     golden_ids: set[str] = set()
-    if gstatus["frozen"] and gstatus["intact"]:
-        golden = read_jsonl(pp.golden)
-        lock = read_json(pp.golden_lock) or {}
-        golden_ids = set(lock.get("ids") or []) | {str(g.get("id")) for g in golden}
+    if gstatus["frozen"] and pp.golden.exists() and sha256_file(pp.golden) == (read_json(pp.golden_lock) or {}).get("sha256"):
+        # the intact core plus every extension file (a tampered one still keeps its items out of the pool)
+        golden = load_golden(pp, "core") + _ext_rows_as_stored(pp)
+        golden_ids = _golden_ids(pp, golden)
     corrections, _ = usage_corrections(pp)
     kept, dropped = _assemble_pool(pp, None, golden, golden_ids)
     pool_by_source = dict(Counter(r["source"] for r in kept))

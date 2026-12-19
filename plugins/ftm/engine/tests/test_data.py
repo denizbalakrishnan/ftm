@@ -267,7 +267,8 @@ def test_freeze_golden(pp, tmp_path):
     assert lock["sha256"] == sha256_file(pp.golden) and lock["count"] == 40 and len(lock["ids"]) == 40
     golden = load_golden(pp)
     assert all(g["source"] != "feedback" for g in golden)
-    assert set(golden[0]) == {"id", "messages", "source", "meta"}
+    assert set(golden[0]) == {"id", "messages", "source", "meta", "golden_set"} and golden[0]["golden_set"] == "core"
+    assert set(read_jsonl(pp.golden)[0]) == {"id", "messages", "source", "meta"}
     assert golden_status(pp)["intact"] is True
 
     with pytest.raises(FtmError) as e:
@@ -536,3 +537,295 @@ def test_build_leaves_out_synthetic_rows_of_rejected_rounds(pp, tmp_path):
     assert m["dropped_counts"]["rejected_round"] == 10
     assert all(d["round"] == 2 for d in m["dropped"] if d["reason"] == "rejected_round")
     assert data_stats(pp)["train_pool"]["dropped_counts"]["rejected_round"] == 10
+
+
+# ---- golden extensions ---------------------------------------------------------------------
+def ext_item(i, text=None, source="real", answer=None, system=None):
+    msgs = [{"role": "user", "content": text or f"exam {words(14)}"},
+            {"role": "assistant", "content": answer or f"answer {i}"}]
+    if system:
+        msgs.insert(0, {"role": "system", "content": system})
+    return {"id": f"ext-{i:03d}", "messages": msgs, "source": source, "meta": {"author": "blind"}}
+
+
+def frozen(pp, tmp_path, size=12):
+    seed_data(pp, tmp_path)
+    freeze_golden(pp, None, size=size)
+
+
+def test_extend_golden_locks_separately_and_never_touches_core(pp, tmp_path):
+    from ftm.data import extend_golden, golden_versions
+    frozen(pp, tmp_path)
+    core_bytes, lock_bytes = pp.golden.read_bytes(), pp.golden_lock.read_bytes()
+    src = write_jsonl(tmp_path / "ext.jsonl", [ext_item(i, system="Be brief." if i == 0 else None) for i in range(5)])
+
+    rep = extend_golden(pp, None, src, "ext1", dry_run=True)
+    assert rep["count"] == 5 and rep["dry_run"] and not pp.golden_ext("ext1").exists()
+    assert pp.golden_ext_tags() == []
+
+    rep = extend_golden(pp, None, src, "ext1", provenance="written blind by the user")
+    assert pp.golden.read_bytes() == core_bytes and pp.golden_lock.read_bytes() == lock_bytes
+    lock = read_json(pp.golden_ext_lock("ext1"))
+    assert lock["tag"] == "ext1" and lock["count"] == 5 and lock["sha256"] == sha256_file(pp.golden_ext("ext1"))
+    assert lock["ids"] == [f"ext-{i:03d}" for i in range(5)] and len(lock["dedupe_keys"]) == 5
+    assert lock["parent_golden_sha256"] == read_json(pp.golden_lock)["sha256"]
+    assert lock["provenance"] == "written blind by the user" and lock["frozen_at"]
+    assert rep["by_source"] == {"real": 5} and rep["sha256"] == lock["sha256"]
+    assert read_jsonl(pp.golden_ext("ext1"))[0]["meta"] == {"author": "blind"}
+    assert pp.golden_ext_tags() == ["ext1"]
+
+    every = load_golden(pp)
+    assert len(every) == 12 + 5 and [g["golden_set"] for g in every] == ["core"] * 12 + ["ext1"] * 5
+    assert [g["golden_set"] for g in load_golden(pp, "core")] == ["core"] * 12
+    assert [g["id"] for g in load_golden(pp, "ext1")] == lock["ids"]
+    with pytest.raises(FtmError) as e:
+        load_golden(pp, "ext9")
+    assert e.value.code == "BAD_GOLDEN_SET"
+    assert golden_versions(pp) == {"core": read_json(pp.golden_lock)["sha256"], "ext1": lock["sha256"]}
+    st = golden_status(pp)
+    assert st["intact"] is True and st["extensions"] == [{"tag": "ext1", "count": 5, "intact": True}]
+
+    for tag, code in (("ext1", "GOLDEN_EXT_EXISTS"), ("bad", "BAD_TAG"), ("ext", "BAD_TAG")):
+        with pytest.raises(FtmError) as e:
+            extend_golden(pp, None, src, tag)
+        assert e.value.code == code
+    # a second extension sorts numerically and stacks after the first
+    extend_golden(pp, None, write_jsonl(tmp_path / "ext10.jsonl", [ext_item(i) for i in range(20, 22)]), "ext10")
+    extend_golden(pp, None, write_jsonl(tmp_path / "ext2.jsonl", [ext_item(i) for i in range(30, 31)]), "ext2")
+    assert pp.golden_ext_tags() == ["ext1", "ext2", "ext10"]
+    assert [g["golden_set"] for g in load_golden(pp)][-3:] == ["ext2", "ext10", "ext10"]
+
+
+def test_extend_golden_needs_an_intact_frozen_core(pp, tmp_path):
+    from ftm.data import extend_golden
+    src = write_jsonl(tmp_path / "ext.jsonl", [ext_item(0)])
+    with pytest.raises(FtmError) as e:
+        extend_golden(pp, None, src, "ext1")
+    assert e.value.code == "NO_GOLDEN"
+    frozen(pp, tmp_path)
+    with open(pp.golden, "a", encoding="utf-8") as f:
+        f.write("\n")
+    with pytest.raises(FtmError) as e:
+        extend_golden(pp, None, src, "ext1")
+    assert e.value.code == "GOLDEN_TAMPERED" and not pp.golden_ext("ext1").exists()
+
+
+def test_golden_extension_tamper_detection_per_file(pp, tmp_path):
+    from ftm.data import extend_golden
+    frozen(pp, tmp_path)
+    extend_golden(pp, None, write_jsonl(tmp_path / "ext.jsonl", [ext_item(i) for i in range(3)]), "ext1")
+    path = pp.golden_ext("ext1")
+    good = path.read_bytes()
+    path.write_bytes(good.replace(b"answer 0", b"answer X"))
+    with pytest.raises(FtmError) as e:
+        load_golden(pp)
+    assert e.value.code == "GOLDEN_TAMPERED" and "golden_ext1.jsonl" in e.value.message
+    assert len(load_golden(pp, "core")) == 12  # the core still verifies on its own
+    st = golden_status(pp)
+    assert st["intact"] is False and "golden_ext1.jsonl" in st["problem"]
+    assert st["extensions"][0]["intact"] is False
+    with pytest.raises(FtmError) as e:  # nothing is built on a tampered exam
+        build_round_data(pp, text_spec(), 1)
+    assert e.value.code == "GOLDEN_TAMPERED"
+    path.unlink()
+    with pytest.raises(FtmError) as e:
+        load_golden(pp, "ext1")
+    assert e.value.code == "GOLDEN_TAMPERED" and "missing" in e.value.message
+    path.write_bytes(good)
+    assert len(load_golden(pp)) == 15
+    # the core is checked first and named in its own error
+    with open(pp.golden, "a", encoding="utf-8") as f:
+        f.write("\n")
+    with pytest.raises(FtmError) as e:
+        load_golden(pp, "ext1")
+    assert e.value.code == "GOLDEN_TAMPERED" and "golden.jsonl" in e.value.message
+
+
+def test_extend_golden_refuses_invalid_rows(pp, tmp_path):
+    from ftm.data import extend_golden
+    frozen(pp, tmp_path)
+    bad = [
+        {**ext_item(0), "source": "feedback"},
+        {**ext_item(1), "id": None},
+        {"id": "ext-x", "messages": [{"role": "user", "content": "a b c"}, {"role": "assistant", "content": "x"},
+                                     {"role": "user", "content": "more"}, {"role": "assistant", "content": "y"}],
+         "source": "real"},
+        {"id": "ext-y", "input": "no messages", "output": "x", "source": "real"},
+        "{broken",
+    ]
+    with pytest.raises(FtmError) as e:
+        extend_golden(pp, None, write_jsonl(tmp_path / "bad.jsonl", [ext_item(9)] + bad), "ext1")
+    assert e.value.code == "BAD_GOLDEN_EXT" and "5 invalid row(s)" in e.value.message
+    assert "source must be real or synthetic" in e.value.message and "[system?, user, assistant]" in e.value.message
+    # the answer must satisfy the spec (JSON task: schema-valid output)
+    good = {"items": [{"task": "t", "owner": None, "due": None, "priority": "low"}]}
+    with pytest.raises(FtmError) as e:
+        extend_golden(pp, json_spec(), write_jsonl(tmp_path / "j.jsonl", [ext_item(0, answer="not json")]), "ext1")
+    assert e.value.code == "BAD_GOLDEN_EXT" and "invalid_json_target" in e.value.message
+    rep = extend_golden(pp, json_spec(), write_jsonl(tmp_path / "j2.jsonl", [ext_item(0, answer=json.dumps(good))]),
+                        "ext1", dry_run=True)
+    assert rep["count"] == 1
+    assert not pp.golden_ext("ext1").exists()
+
+
+def test_extend_golden_refuses_id_and_input_collisions(pp, tmp_path):
+    from ftm.data import _load_data_rows, extend_golden
+    frozen(pp, tmp_path)
+    # a synthetic file of a REJECTED round still counts: its rows stay on disk
+    rejected_text = f"rejected round input {words()}"
+    add_data(pp, None, write_jsonl(tmp_path / "src" / "r2.jsonl", [{"input": rejected_text, "output": "o"}]),
+             "synthetic", round=2)
+    pp.round_dir(2).mkdir(parents=True, exist_ok=True)
+    (pp.round_dir(2) / "decision.json").write_text(json.dumps({"round": 2, "accepted": False}), encoding="utf-8")
+    pool, _ = _load_data_rows(pp)
+    core = load_golden(pp, "core")
+    train_only = next(r for r in pool if r["id"] not in {g["id"] for g in core})
+
+    cases = {
+        "id of a pool row": {**ext_item(0), "id": train_only["id"]},
+        "id of a core item": {**ext_item(1), "id": core[0]["id"]},
+        "input of a pool row": ext_item(2, text=train_only["messages"][0]["content"].upper()),
+        "input of a rejected round's row": ext_item(3, text=rejected_text),
+        "input of a core item": ext_item(4, text=core[1]["messages"][-2]["content"]),
+    }
+    for what, row in cases.items():
+        with pytest.raises(FtmError) as e:
+            extend_golden(pp, None, write_jsonl(tmp_path / "c.jsonl", [ext_item(50), row]), "ext1")
+        assert e.value.code == "GOLDEN_EXT_CONFLICT", what
+        assert not pp.golden_ext("ext1").exists() and not pp.golden_ext_lock("ext1").exists()
+    dup = ext_item(60)
+    with pytest.raises(FtmError) as e:  # within the file: same id, and same input under another id
+        extend_golden(pp, None, write_jsonl(tmp_path / "d.jsonl", [dup, dup, {**dup, "id": "ext-other"}]), "ext1")
+    assert e.value.code == "GOLDEN_EXT_CONFLICT" and "id already used" in e.value.message
+    assert "same input as golden ext1:ext-060" in e.value.message
+    # other extensions are exam items too
+    first = ext_item(70)
+    extend_golden(pp, None, write_jsonl(tmp_path / "e1.jsonl", [first]), "ext1")
+    for row in (first, {**ext_item(71), "messages": first["messages"]}):
+        with pytest.raises(FtmError) as e:
+            extend_golden(pp, None, write_jsonl(tmp_path / "e2.jsonl", [row]), "ext2")
+        assert e.value.code == "GOLDEN_EXT_CONFLICT" and "golden ext1" in e.value.message
+
+
+def test_extend_golden_near_copies_refused_at_06_and_warned_from_04(pp, tmp_path):
+    from ftm.data import extend_golden
+    frozen(pp, tmp_path)
+    base = [f"tok{i}" for i in range(30)]
+    near = " ".join(base[:24] + [f"zz{i}" for i in range(6)])  # jaccard 0.625 with base
+    loose = " ".join(base[:21] + [f"yy{i}" for i in range(9)])  # jaccard 0.486
+    add_data(pp, None, write_jsonl(tmp_path / "src" / "pool.jsonl", [{"input": near, "output": "o"}]), "synthetic")
+    with pytest.raises(FtmError) as e:
+        extend_golden(pp, None, write_jsonl(tmp_path / "n.jsonl", [ext_item(0, text=" ".join(base))]), "ext1")
+    assert e.value.code == "GOLDEN_EXT_CONFLICT" and "near-copy" in e.value.message and "0.625" in e.value.message
+
+    pp2 = ProjectPaths(tmp_path / "projects" / "demo2")
+    pp2.root.mkdir(parents=True)
+    frozen(pp2, tmp_path / "b")
+    add_data(pp2, None, write_jsonl(tmp_path / "src2" / "pool.jsonl", [{"input": loose, "output": "o"}]), "synthetic")
+    rep = extend_golden(pp2, None, write_jsonl(tmp_path / "w.jsonl", [ext_item(0, text=" ".join(base))]), "ext1")
+    assert rep["count"] == 1 and len(rep["near_pairs"]) == 1
+    pair = rep["near_pairs"][0]
+    assert pair["id"] == "ext-000" and pair["jaccard"] == pytest.approx(0.486, abs=1e-3)
+    assert pair["other"] == "pool synthetic/pool.jsonl"
+    assert any("ext-000 resembles" in w for w in rep["warnings"])
+
+
+def test_golden_extension_files_never_become_training_data(pp, tmp_path):
+    from ftm.data import _iter_data_files, _load_data_rows, extend_golden
+    frozen(pp, tmp_path)
+    items = [ext_item(i) for i in range(4)]
+    extend_golden(pp, None, write_jsonl(tmp_path / "ext.jsonl", items), "ext1")
+    assert all(p.parent.name in ("real", "synthetic", "feedback") for _, p in _iter_data_files(pp))
+    rows, _ = _load_data_rows(pp)
+    assert not {r["id"] for r in rows} & {i["id"] for i in items}
+    # adding a copy of an extension item is refused as a golden duplicate
+    rep = add_data(pp, None, write_jsonl(tmp_path / "leak.jsonl", [{"messages": items[0]["messages"]}]), "synthetic")
+    assert rep["added"] == 0 and rep["duplicates"][0]["duplicate_of"] == "golden:ext1:ext-000"
+    # a copy and a near-copy slipped into a data file are dropped at build
+    text = items[1]["messages"][0]["content"]
+    write_jsonl(pp.data / "synthetic" / "manual.jsonl", [
+        {"id": "syn-copy", "messages": [{"role": "user", "content": text}, {"role": "assistant", "content": "a"}]},
+        {"id": "syn-near", "messages": [{"role": "user", "content": text + " too"},
+                                        {"role": "assistant", "content": "a"}]},
+    ])
+    m = build_round_data(pp, text_spec(), 1)
+    ids = {r["id"] for r in read_jsonl(pp.round_dir(1) / "train.jsonl")}
+    assert not ids & ({i["id"] for i in items} | {"syn-copy", "syn-near"})
+    assert m["dropped_counts"]["golden_duplicate"] == 1 and m["dropped_counts"]["near_golden"] == 1
+    assert next(d for d in m["dropped"] if d["reason"] == "near_golden")["golden_id"] == "ext-001"
+    assert m["golden_count"] == 16 and m["golden_sha256"] == read_json(pp.golden_lock)["sha256"]
+    assert set(m["golden_versions"]) == {"core", "ext1"}
+    assert data_stats(pp)["golden"]["extensions"][0]["tag"] == "ext1"
+
+
+def test_build_train_bytes_identical_after_a_far_extension(pp, tmp_path):
+    from ftm.data import extend_golden
+    frozen(pp, tmp_path)
+    spec = text_spec()
+    before = build_round_data(pp, spec, 1)
+    train_before = (pp.round_dir(1) / "train.jsonl").read_bytes()
+    manifest_before = read_json(pp.round_dir(1) / "data_manifest.json")
+    assert before["golden_versions"] == {"core": read_json(pp.golden_lock)["sha256"]}
+    extend_golden(pp, None, write_jsonl(tmp_path / "ext.jsonl", [ext_item(i) for i in range(5)]), "ext1")
+    after = build_round_data(pp, spec, 1)
+    assert (pp.round_dir(1) / "train.jsonl").read_bytes() == train_before
+    manifest_after = read_json(pp.round_dir(1) / "data_manifest.json")
+    changed = {k for k in manifest_before if manifest_before[k] != manifest_after[k]}
+    assert changed - {"created"} == {"golden_count", "golden_versions"}  # created: same second or not
+    assert after["golden_count"] == before["golden_count"] + 5 and after["sha256"] == before["sha256"]
+
+
+def test_extend_golden_refuses_usage_corrections_and_trained_rows(pp, tmp_path):
+    from ftm.data import extend_golden
+    frozen(pp, tmp_path)
+    corrected = f"usage prompt {words()}"
+    append_jsonl(pp.usage, {"id": "u1", "prompt": corrected, "model": "m"})
+    append_jsonl(pp.usage_ratings, {"output_id": "u1", "rating": 2, "correction": "fixed answer"})
+    build_round_data(pp, text_spec(), 1)
+    trained = read_jsonl(pp.round_dir(1) / "train.jsonl")
+    assert any(r["messages"][-2]["content"] == corrected for r in trained)
+    # a row that was trained on and later removed from data/ is still known to the model
+    removed = next(r for r in trained if r["source"] == "synthetic")
+    gen = pp.data / "synthetic" / "gen.jsonl"
+    gen.write_text("".join(json.dumps(r) + "\n" for r in read_jsonl(gen) if r["id"] != removed["id"]),
+                   encoding="utf-8")
+    removed_text = removed["messages"][-2]["content"]
+    for what, text in (("usage correction", corrected), ("trained r001/train.jsonl", removed_text)):
+        with pytest.raises(FtmError) as e:
+            extend_golden(pp, None, write_jsonl(tmp_path / "u.jsonl", [ext_item(0, text=text)]), "ext1")
+        assert e.value.code == "GOLDEN_EXT_CONFLICT" and what in e.value.message, what
+        with pytest.raises(FtmError) as e:  # near-copies too
+            extend_golden(pp, None, write_jsonl(tmp_path / "u.jsonl", [ext_item(0, text=text + " please")]), "ext1")
+        assert e.value.code == "GOLDEN_EXT_CONFLICT" and "near-copy" in e.value.message, what
+    assert not pp.golden_ext("ext1").exists()
+
+
+def test_golden_extension_without_lock_fails_closed(pp, tmp_path):
+    from ftm.data import extend_golden, golden_versions
+    frozen(pp, tmp_path)
+    items = [ext_item(i) for i in range(3)]
+    extend_golden(pp, None, write_jsonl(tmp_path / "ext.jsonl", items), "ext1")
+    text = items[0]["messages"][0]["content"]
+    # a correction of an eval output lands in data/feedback with the exam item's exact input
+    write_jsonl(pp.data / "feedback" / "r001-ratings.jsonl", [
+        {"id": "fb-leak", "source": "feedback",
+         "messages": [{"role": "user", "content": text}, {"role": "assistant", "content": "a"}]}])
+    pp.golden_ext_lock("ext1").unlink()
+    st = golden_status(pp)
+    assert st["intact"] is False and "golden_ext1.lock.json is missing" in st["problem"]
+    assert st["extensions"] == [{"tag": "ext1", "count": 3, "intact": False, "problem": st["problem"]}]
+    for gs in ("all", "ext1"):
+        with pytest.raises(FtmError) as e:
+            load_golden(pp, gs)
+        assert e.value.code == "GOLDEN_TAMPERED" and "golden_ext1.jsonl" in e.value.message
+    assert len(load_golden(pp, "core")) == 12
+    with pytest.raises(FtmError) as e:  # no build on an exam with a missing lock
+        build_round_data(pp, text_spec(), 1)
+    assert e.value.code == "GOLDEN_TAMPERED" and not (pp.round_dir(1) / "train.jsonl").exists()
+    with pytest.raises(FtmError) as e:
+        extend_golden(pp, None, write_jsonl(tmp_path / "e2.jsonl", [ext_item(9)]), "ext2")
+    assert e.value.code == "GOLDEN_TAMPERED"
+    # the orphaned items still never count as trainable pool rows
+    pool = data_stats(pp)["train_pool"]
+    assert pool["dropped_counts"].get("golden_duplicate") == 1 and pool["by_source"]["feedback"] == 5
+    assert golden_versions(pp) == {"core": read_json(pp.golden_lock)["sha256"]}

@@ -482,7 +482,11 @@ def gather_data_stats(pp: ProjectPaths, usage_rows: list[dict[str, Any]]) -> dic
     """Trainable pool by source, as `ftm data build` would see it (golden, duplicate, near-golden
     and invalid rows excluded: the golden rows stay in data/real|synthetic files, so raw line
     counts overstate the pool by up to GOLDEN_SIZE). Falls back to raw counts if stats fail."""
-    from .data import data_stats
+    from .data import data_stats, read_golden_rows
+    golden_rows = read_golden_rows(pp)
+    n_golden = len(golden_rows)  # core + extension items (shown)
+    # only core items sit inside data/real|synthetic files; extensions live in data/golden_<tag>.jsonl
+    n_core = sum(1 for g in golden_rows if g.get("golden_set") == "core")
     try:
         tp = data_stats(pp)["train_pool"]
         pool = {s: int((tp.get("by_source") or {}).get(s, 0)) for s in ("real", "synthetic", "feedback")}
@@ -492,8 +496,8 @@ def gather_data_stats(pp: ProjectPaths, usage_rows: list[dict[str, Any]]) -> dic
         pool = {s: sum(_count_rows(p) for p in sorted(pp.source_dir(s).glob("*.jsonl"))
                        if not p.name.endswith("-ratings.jsonl"))
                 for s in ("real", "synthetic", "feedback")}
-        total = max(0, sum(pool.values()) - _count_rows(pp.golden))
-    return {"pool": pool, "pool_total": total, "golden": _count_rows(pp.golden),
+        total = max(0, sum(pool.values()) - n_core)
+    return {"pool": pool, "pool_total": total, "golden": n_golden,
             "usage_corrections": sum(1 for r in usage_rows if r.get("correction"))}
 
 
@@ -773,16 +777,22 @@ def _prune(pp: ProjectPaths, client: OllamaOps, rounds: list[int]) -> tuple[list
 def decide(paths: Paths, pp: ProjectPaths, project: Project, spec: Any, round: int,
            ollama_client: OllamaOps | None = None) -> dict[str, Any]:
     """Accept or reject `round`, promote/prune models, write metrics/decision/feedback, update state."""
+    from .data import assert_same_exam, eval_golden_versions, eval_summary, read_golden_rows
     rd = pp.round_dir(round)
     data = load_round_inputs(pp, round)
+    champ_before = project.champion_round
+    if champ_before is not None and champ_before != round:
+        assert_same_exam(pp, round, champ_before)
     metrics = compute_metrics(pp, spec, round)
     veto = bool((read_json(rd / "veto.json", default={}) or {}).get("veto"))
 
-    champ_before = project.champion_round
     champion_metrics = None
     if champ_before is not None and champ_before != round:
         champion_metrics = read_metrics(pp, champ_before)
-        if champion_metrics is None:
+        champ_exam = eval_golden_versions(pp, champ_before, eval_summary(pp, champ_before))
+        # metrics from before `ftm eval --champion` describe the old exam: recompute them
+        if champion_metrics is None or (champion_metrics.get("golden_versions")
+                                        or eval_golden_versions(pp, champ_before, None)) != champ_exam:
             champion_metrics = compute_metrics(pp, spec, champ_before)
         # How far check_pass_rate may drop before it is more than sampling noise (from the answers).
         champ_outputs = read_jsonl(pp.round_dir(champ_before) / "eval" / "outputs.jsonl")
@@ -848,7 +858,7 @@ def decide(paths: Paths, pp: ProjectPaths, project: Project, spec: Any, round: i
     usage_rows = _since([u for u in read_jsonl(pp.usage_ratings) if isinstance(u, dict)], last_ts)
     golden_inputs = [render_input(o.get("input")) for o in data["outputs"]]
     golden_inputs += [render_input([m for m in (g.get("messages") or []) if m.get("role") == "user"])
-                      for g in read_jsonl(pp.golden) if isinstance(g, dict)]
+                      for g in read_golden_rows(pp)]  # extension inputs are exam items too
     forbidden = forbidden_ngrams(golden_inputs)
     telemetry = dict(data["telemetry"])
     telemetry["train_config"] = read_json(rd / "train_config.json", default={}) or {}

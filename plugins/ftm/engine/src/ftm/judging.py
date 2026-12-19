@@ -238,6 +238,10 @@ def make_packets(pp: ProjectPaths, spec: Any, round: int, batch_size: int = defa
                            hint="The champion's eval outputs were deleted; restore them, or re-run the "
                                 "champion's eval, before pairwise judging.")
         champion = {str(r.get("id")): r for r in read_jsonl(champ_path) if isinstance(r, dict)}
+        if any(str(r.get("id")) not in champion for r in candidate):
+            # items the champion never saw because it was evaluated on another exam: refuse, as decide would
+            from .data import assert_same_exam
+            assert_same_exam(pp, round, champ_round)
 
     items, key_items = build_items(candidate, champion, spec, round, seed)
     judge_dir = rd / "judge"

@@ -305,8 +305,25 @@ def load_round_inputs(pp: ProjectPaths, round: int) -> dict[str, Any]:
     }
 
 
+def by_golden_set(outputs: list[dict[str, Any]], items: list[dict[str, Any]],
+                  judgments: dict[str, dict[str, Any]], axes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Per golden set (core, ext1, ...): n, check_pass_rate, win_rate, pairwise W/L/T (judgments restricted
+    to that set's ids) and by_source. None when every output is from one set."""
+    set_of = {str(o.get("id")): o.get("golden_set") or "core" for o in outputs}
+    sets = list(dict.fromkeys(set_of.values()))
+    if len(sets) < 2:
+        return None
+    out = {}
+    for name in sets:
+        ids = {i for i, s in set_of.items() if s == name}
+        sub = aggregate([i for i in items if i["id"] in ids], {k: j for k, j in judgments.items() if k in ids}, axes)
+        out[name] = {k: sub[k] for k in ("n", "check_pass_rate", "win_rate", "pairwise", "by_source")}
+    return out
+
+
 def compute_metrics(pp: ProjectPaths, spec: Any, round: int) -> dict[str, Any]:
     """metrics.json content for a round (§11). Does not write anything."""
+    from .data import eval_golden_versions
     data = load_round_inputs(pp, round)
     axes = rubric_axes(spec)
     items = item_scores(data["outputs"], data["judgments"], data["ratings"], axes)
@@ -321,7 +338,11 @@ def compute_metrics(pp: ProjectPaths, spec: Any, round: int) -> dict[str, Any]:
         "peak_vram_mb": telemetry.get("peak_vram_mb"),
         "vram_total_mb": telemetry.get("vram_total_mb"),
         "oom_retries": telemetry.get("oom_retries"),
+        "golden_versions": eval_golden_versions(pp, round, data["summary"]),
     }
+    sets = by_golden_set(data["outputs"], items, data["judgments"], axes)
+    if sets:
+        metrics["by_golden_set"] = sets
     metrics["by_criterion"] = criteria_status(metrics, spec)
     return metrics
 

@@ -8,6 +8,8 @@ helps you check it and choose well when the evidence points elsewhere.
 - Symptom → change table
 - Hyperparameter ranges
 - Hardware fitting
+- After a rejected round
+- Extending the exam
 - When to stop or rethink
 
 ## Reading feedback.md
@@ -88,6 +90,39 @@ rejected change was data, its synthetic rows are left out of later builds automa
 (`rejected_round` in `data_manifest.json`), and the engine's suggestion moves to a training change.
 Do not regenerate the same kind of rows; if you choose data again, target different input
 categories or ask the user for real examples.
+
+## Extending the exam
+
+The core golden set has about 40 items, so one item is 2.5 points of check pass rate and a gate
+on it is weak: two rounds a couple of items apart are often within noise, and a model can look
+better or worse on a narrow exam for reasons that do not carry over to real use. When decisions
+keep landing near the threshold, or the exam misses input kinds the user cares about, add items
+instead of re-freezing.
+
+Write the new items blind: from the spec, the user's own examples of new situations, or real
+inputs that were never added as data. Never copy or paraphrase training rows or existing exam
+items; `ftm data extend-golden` refuses an item whose input matches or nearly copies (word n-gram
+Jaccard 0.6 or more) any stored row, including synthetic rows of rejected rounds, usage
+corrections and rows of every train.jsonl already built, and lists pairs from 0.4 as warnings
+worth rewriting. Each answer must satisfy the spec, as a reference
+answer would.
+
+Run `ftm data extend-golden --file items.jsonl --tag ext1 --dry-run` first, fix what it reports,
+then run it without `--dry-run` (add `--provenance "who wrote them and how"`). The items go to
+`data/golden_ext1.jsonl` with their own lock; golden.jsonl and its lock are never touched, so no
+`freeze-golden --force` is needed and the core stays comparable with every earlier round. Later
+extensions use ext2, ext3 and so on. Training builds leave out every exam item and near-copies of
+them, as for the core. Never delete or move a lock on its own: an extension file without its
+lock counts as a tampered exam and stops evals and builds.
+
+The champion was measured on the old exam, so re-evaluate it: `ftm eval --champion` runs its
+exported model on the whole exam without changing the round's state, and keeps the old results
+in `eval.prev-*`. If the current round was already evaluated on the old exam, decide it first on
+that exam; `ftm eval --champion` refuses until then. Decide only compares rounds whose eval
+summaries have the same `golden_versions`; on a mismatch it refuses with GOLDEN_MISMATCH and
+says which side to bring up to date, then re-judge. Headline numbers cover every item; `by_golden_set` in the eval summary
+and metrics.json shows the core and each extension separately, so check that a gain is not
+confined to one set.
 
 ## When to stop or rethink
 

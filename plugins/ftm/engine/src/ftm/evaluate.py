@@ -11,6 +11,7 @@ The pure core (`build_prompt`, `strip_think`, `generation_options`, `evaluate_it
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from pathlib import Path
@@ -19,7 +20,7 @@ from typing import Any, Callable
 from . import defaults
 from .graders import _as_dict, _sget, resolved_checks, run_checks
 from .paths import Paths, ProjectPaths, round_name
-from .util import FtmError, log, now_iso, read_json, write_json, write_jsonl
+from .util import FtmError, log, now_iso, read_json, sha256_text, stamp, write_json, write_jsonl
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 Progress = Callable[[int, int, str], None]
@@ -155,7 +156,8 @@ def evaluate_items(spec: Any, items: list[dict[str, Any]], model: str, client: A
         response, error, latency = _generate(client, model, messages, options, timeout, retries, rid)
         output = strip_think(response.get("content", ""))
         graded = run_checks(spec, output, reference)
-        row = {"id": rid, "source": record.get("source", "unknown"), "input": user_input,
+        row = {"id": rid, "source": record.get("source", "unknown"),
+               "golden_set": record.get("golden_set", "core"), "input": user_input,
                "reference": reference, "output": output, "checks": graded["checks"],
                "check_pass": graded["check_pass"], "check_score": graded["check_score"],
                "check_details": graded["details"], "latency_s": round(latency, 3),
@@ -271,6 +273,71 @@ def summarize(rows: list[dict[str, Any]], check_names: list[str]) -> dict[str, A
     }
 
 
+def summarize_by_golden_set(rows: list[dict[str, Any]], check_names: list[str]) -> dict[str, Any] | None:
+    """{set: {n, check_pass_rate, mean_check_score, by_check, by_source}} when the eval covered more
+    than one golden set (core + extensions), else None."""
+    sets = list(dict.fromkeys(r.get("golden_set", "core") for r in rows))
+    if len(sets) < 2:
+        return None
+    keys = ("n", "check_pass_rate", "mean_check_score", "by_check", "by_source")
+    out = {}
+    for name in sets:
+        full = summarize([r for r in rows if r.get("golden_set", "core") == name], check_names)
+        out[name] = {k: full[k] for k in keys}
+    return out
+
+
+def _versions_tag(versions: dict[str, Any]) -> str:
+    """Short name of an exam version: the core sha alone, or a hash over every set's sha."""
+    if set(versions) == {"core"}:
+        return str(versions.get("core") or "unknown")[:8]
+    return sha256_text(json.dumps(versions, sort_keys=True))[:8]
+
+
+def _free_sibling(base: Path) -> Path:
+    dest, n = base, 1
+    while dest.exists():
+        n += 1
+        dest = base.with_name(f"{base.name}-{n}")
+    return dest
+
+
+def eval_backup_path(pp: ProjectPaths, round: int) -> Path | None:
+    """Where rounds/rNNN/eval goes before a re-eval: eval.prev-<exam sha>-<UTC stamp>; None if there is none."""
+    from .data import eval_golden_versions
+    eval_dir = pp.round_dir(round) / "eval"
+    if not eval_dir.exists():
+        return None
+    old = read_json(eval_dir / "summary.json", default={}) or {}
+    return _free_sibling(pp.round_dir(round) / f"eval.prev-{_versions_tag(eval_golden_versions(pp, round, old))}-{stamp()}")
+
+
+def swap_in_eval(pp: ProjectPaths, round: int, new_dir: Path, backup: Path | None) -> None:
+    """Move the old eval dir to `backup` (never deleted), then `new_dir` to eval. A locked file (Windows)
+    raises a retryable EVAL_BACKUP_FAILED and leaves the new results in `new_dir`."""
+    eval_dir = pp.round_dir(round) / "eval"
+    keep = (f"The new results are kept in {new_dir}; to use them without re-running, move {eval_dir} aside "
+            f"and rename {new_dir.name} to eval.")
+    if backup is not None:
+        try:
+            eval_dir.rename(backup)
+        except OSError as e:
+            raise FtmError("EVAL_BACKUP_FAILED", f"Could not move {eval_dir} to {backup.name}: {e}",
+                           hint=f"Close any program holding files under {eval_dir} and retry. {keep}",
+                           retryable=True) from e
+    try:
+        new_dir.rename(eval_dir)
+    except OSError as e:
+        if backup is not None:
+            try:
+                backup.rename(eval_dir)  # put the old results back where they were
+            except OSError:
+                pass
+        raise FtmError("EVAL_BACKUP_FAILED", f"Could not move {new_dir.name} to {eval_dir}: {e}",
+                       hint=f"Close any program holding files under {pp.round_dir(round)} and retry. {keep}",
+                       retryable=True) from e
+
+
 # ---- I/O ---------------------------------------------------------------------------------
 def _progress_fn(ctx: Any) -> Progress | None:
     fn = getattr(ctx, "progress", None) if ctx is not None else None
@@ -299,7 +366,7 @@ def _default_client() -> Any:
 def run(ctx: Any, paths: Paths, pp: ProjectPaths, round: int, args: dict[str, Any] | None,
         client: Any = None) -> dict[str, Any]:
     """Evaluate round `round`; writes eval/outputs.jsonl + eval/summary.json and returns the summary."""
-    from .data import load_golden
+    from .data import golden_versions, load_golden
     from .spec import load_spec
 
     args = args or {}
@@ -319,10 +386,23 @@ def run(ctx: Any, paths: Paths, pp: ProjectPaths, round: int, args: dict[str, An
                           samples=eval_samples(spec, args.get("samples")))
     names = [name for name, _ in resolved_checks(spec)]
     summary = {"round": round, "model": model, **summarize(rows, names),
-               "started": started, "ended": now_iso()}
+               "golden_versions": golden_versions(pp), "started": started, "ended": now_iso()}
+    by_set = summarize_by_golden_set(rows, names)
+    if by_set:
+        summary["by_golden_set"] = by_set
     eval_dir: Path = pp.round_dir(round) / "eval"
-    write_jsonl(eval_dir / "outputs.jsonl", rows)
-    write_json(eval_dir / "summary.json", summary)
+    if args.get("champion_reeval"):
+        # `ftm eval --champion`: write aside first, then keep the old results next to the new ones
+        backup = eval_backup_path(pp, round)
+        if backup:
+            summary["previous_eval"] = str(backup)
+        new_dir = _free_sibling(pp.round_dir(round) / f"eval.new-{stamp()}")
+        write_jsonl(new_dir / "outputs.jsonl", rows)
+        write_json(new_dir / "summary.json", summary)
+        swap_in_eval(pp, round, new_dir, backup)
+    else:
+        write_jsonl(eval_dir / "outputs.jsonl", rows)
+        write_json(eval_dir / "summary.json", summary)
     log(f"eval {round_name(round)} {model}: pass {summary['check_pass_rate']:.2f}, "
         f"score {summary['mean_check_score']:.2f}, {summary['tokens_per_sec']} tok/s")
     return {**summary, "artifacts": [str(eval_dir / "outputs.jsonl"), str(eval_dir / "summary.json")]}

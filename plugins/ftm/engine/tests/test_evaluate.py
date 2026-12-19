@@ -366,3 +366,95 @@ def test_run_ollama_down_writes_nothing(project):
 
 def test_light_env_does_not_import_torch():
     assert "torch" not in sys.modules and "transformers" not in sys.modules
+
+
+# ---- golden extensions ------------------------------------------------------------------------
+def _extend(pp, tmp_path, rows, tag="ext1"):
+    from ftm.data import extend_golden
+    from ftm.spec import load_spec
+    src = tmp_path / f"{tag}.jsonl"
+    write_jsonl(src, rows)
+    return extend_golden(pp, load_spec(pp.spec), src, tag)
+
+
+def test_run_reports_each_golden_set(project, tmp_path):
+    paths, pp = project
+    lock_sha = read_json(pp.golden_lock)["sha256"]
+    rep = _extend(pp, tmp_path, [{**rec(i, o), "id": f"x-{i}"} for i, o in ((4, "Dee"), (5, "Eve"))])
+    write_json(pp.round_dir(1) / "export.json", {"ollama_model": "m"})
+    client = FakeClient([ok("Ana"), ok("Bo"), "garbage", ok("Dee"), "garbage"])
+    evaluate.run(None, paths, pp, 1, {"samples": 1}, client=client)
+    out = read_jsonl(pp.round_dir(1) / "eval" / "outputs.jsonl")
+    assert [(r["id"], r["golden_set"]) for r in out] == [("g-1", "core"), ("g-2", "core"), ("g-3", "core"),
+                                                         ("x-4", "ext1"), ("x-5", "ext1")]
+    s = read_json(pp.round_dir(1) / "eval" / "summary.json")
+    assert s["n"] == 5 and s["check_pass_rate"] == pytest.approx(0.6)  # headline over every item
+    assert s["golden_versions"] == {"core": lock_sha, "ext1": rep["sha256"]}
+    core, ext = s["by_golden_set"]["core"], s["by_golden_set"]["ext1"]
+    assert core["n"] == 3 and core["check_pass_rate"] == pytest.approx(0.6667)
+    assert ext["n"] == 2 and ext["check_pass_rate"] == 0.5 and ext["by_check"]["json_valid"] == 0.5
+    assert set(core) == {"n", "check_pass_rate", "mean_check_score", "by_check", "by_source"}
+    assert set(ext["by_source"]) == {"real"}
+
+
+def test_run_core_only_has_versions_but_no_per_set_block(project):
+    paths, pp = project
+    write_json(pp.round_dir(1) / "export.json", {"ollama_model": "m"})
+    evaluate.run(None, paths, pp, 1, {"samples": 1}, client=FakeClient([ok("Ana"), ok("Bo"), ok("Cy")]))
+    s = read_json(pp.round_dir(1) / "eval" / "summary.json")
+    assert s["golden_versions"] == {"core": read_json(pp.golden_lock)["sha256"]} and "by_golden_set" not in s
+    assert "previous_eval" not in s
+
+
+def test_champion_reeval_moves_the_old_eval_aside(project, tmp_path):
+    paths, pp = project
+    write_json(pp.round_dir(0) / "export.json", {"ollama_model": "ftm-notes2json:r000"})
+    evaluate.run(None, paths, pp, 0, {"samples": 1}, client=FakeClient([ok("Ana"), ok("Bo"), ok("Cy")]))
+    old_summary = (pp.round_dir(0) / "eval" / "summary.json").read_bytes()
+    core_sha = read_json(pp.golden_lock)["sha256"]
+    _extend(pp, tmp_path, [{**rec(4, "Dee"), "id": "x-4"}])
+    # a failing re-eval leaves the old results where they are
+    with pytest.raises(FtmError):
+        evaluate.run(None, paths, pp, 0, {"samples": 1, "champion_reeval": True},
+                     client=FakeClient([httpx.ConnectError("refused")]))
+    assert (pp.round_dir(0) / "eval" / "summary.json").read_bytes() == old_summary
+    result = evaluate.run(None, paths, pp, 0, {"samples": 1, "champion_reeval": True},
+                          client=FakeClient([ok("Ana"), ok("Bo"), ok("Cy"), ok("Dee")]))
+    prev = sorted(p for p in pp.round_dir(0).iterdir() if p.name.startswith("eval.prev-"))
+    assert len(prev) == 1 and prev[0].name.startswith(f"eval.prev-{core_sha[:8]}-")
+    assert (prev[0] / "summary.json").read_bytes() == old_summary and (prev[0] / "outputs.jsonl").exists()
+    s = read_json(pp.round_dir(0) / "eval" / "summary.json")
+    assert s["n"] == 4 and set(s["golden_versions"]) == {"core", "ext1"} and result["previous_eval"] == str(prev[0])
+    # a second re-eval keeps both earlier evals (named after the exam each was made on)
+    evaluate.run(None, paths, pp, 0, {"samples": 1, "champion_reeval": True},
+                 client=FakeClient([ok("Ana"), ok("Bo"), ok("Cy"), ok("Dee")]))
+    assert len([p for p in pp.round_dir(0).iterdir() if p.name.startswith("eval.prev-")]) == 2
+
+
+def test_champion_reeval_keeps_new_results_when_the_old_eval_is_locked(project, tmp_path, monkeypatch):
+    from pathlib import Path
+    paths, pp = project
+    write_json(pp.round_dir(0) / "export.json", {"ollama_model": "ftm-notes2json:r000"})
+    evaluate.run(None, paths, pp, 0, {"samples": 1}, client=FakeClient([ok("Ana"), ok("Bo"), ok("Cy")]))
+    old_summary = (pp.round_dir(0) / "eval" / "summary.json").read_bytes()
+    _extend(pp, tmp_path, [{**rec(4, "Dee"), "id": "x-4"}])
+    real_rename = Path.rename
+
+    def locked(self, target):
+        if self.name == "eval":  # a viewer holds a file under rounds/r000/eval (WinError 32)
+            raise PermissionError(32, "The process cannot access the file")
+        return real_rename(self, target)
+    monkeypatch.setattr(Path, "rename", locked)
+    with pytest.raises(FtmError) as e:
+        evaluate.run(None, paths, pp, 0, {"samples": 1, "champion_reeval": True},
+                     client=FakeClient([ok("Ana"), ok("Bo"), ok("Cy"), ok("Dee")]))
+    assert e.value.code == "EVAL_BACKUP_FAILED" and e.value.retryable and "eval.new-" in e.value.hint
+    assert (pp.round_dir(0) / "eval" / "summary.json").read_bytes() == old_summary
+    new = [p for p in pp.round_dir(0).iterdir() if p.name.startswith("eval.new-")]
+    assert len(new) == 1 and read_json(new[0] / "summary.json")["n"] == 4 and (new[0] / "outputs.jsonl").exists()
+    assert not any(p.name.startswith("eval.prev-") for p in pp.round_dir(0).iterdir())
+    monkeypatch.setattr(Path, "rename", real_rename)
+    evaluate.run(None, paths, pp, 0, {"samples": 1, "champion_reeval": True},
+                 client=FakeClient([ok("Ana"), ok("Bo"), ok("Cy"), ok("Dee")]))
+    assert read_json(pp.round_dir(0) / "eval" / "summary.json")["n"] == 4
+    assert [p.name.startswith("eval.prev-") for p in pp.round_dir(0).iterdir()].count(True) == 1

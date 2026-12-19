@@ -528,6 +528,21 @@ def tail_log(paths: Paths, job_id: str, n: int = 40) -> str:
     return "\n".join(lines[-n:])
 
 
+def keeps_state(job: dict[str, Any]) -> bool:
+    """Jobs that return the project to the state it had before them instead of advancing it."""
+    kind, args = job.get("kind"), job.get("args") or {}
+    return bool((kind == "train" and args.get("smoke")) or (kind == "export" and args.get("reexport"))
+                or (kind == "eval" and args.get("champion_reeval")))
+
+
+def other_round(job: dict[str, Any]) -> int | None:
+    """The round a job ran for when it is not the project's current one (champion re-eval), else None."""
+    if job.get("kind") == "eval" and (job.get("args") or {}).get("champion_reeval"):
+        r = job.get("round")
+        return int(r) if isinstance(r, int) else -1
+    return None
+
+
 def release_project(paths: Paths, job: dict[str, Any], ok: bool, detail: str = "") -> str | None:
     """End the project's job state (Project.end_job) if this job still owns it. Returns the new state."""
     kind, name = job.get("kind"), job.get("project")
@@ -538,18 +553,17 @@ def release_project(paths: Paths, job: dict[str, Any], ok: bool, detail: str = "
     running, _ = JOB_STATES[kind]
     if proj.active_job != job.get("id") or proj.state != running:
         return None  # the CLI has not recorded this job yet, or someone already moved the state on
-    keep = (kind == "train" and (job.get("args") or {}).get("smoke")) or \
-        (kind == "export" and (job.get("args") or {}).get("reexport"))
-    if ok and keep:
+    if ok and keeps_state(job):
         # smoke: a pipeline check on a tiny stand-in model, not this round's adapter; advancing to
         # `trained` would let `ftm export` merge it into the real base model and fail.
         # reexport: a missing Ollama model was rebuilt; the round's eval/judge/rating results stay valid.
+        # champion_reeval: the champion was re-evaluated on the current exam; the round goes on where it was.
         proj.set_state(proj.pre_job_state or "data_built",
                        f"{kind} job done {detail}".strip() + " (state unchanged)")
         proj.active_job = None
         proj.pre_job_state = None
     else:
-        proj.end_job(kind, ok, detail, error=job.get("error"), job_id=job.get("id"))
+        proj.end_job(kind, ok, detail, error=job.get("error"), job_id=job.get("id"), other_round=other_round(job))
     proj.save(pp)
     return proj.state
 

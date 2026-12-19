@@ -441,3 +441,155 @@ def test_config_set_home_warns_when_ftm_home_wins(home, capsys, tmp_path):
     short = str(Path(tmp_path.anchor) / "ftm-other")  # only stored, never created; long paths are refused
     env = run(capsys, "config", "set", "home", short)
     assert env["status"] == "needs_action" and env["data"]["resolved_home"] == str(home)
+
+
+# ---- golden extensions ---------------------------------------------------------------------
+EXT_NOTES = ["Facilities sync: Rosa orders ergonomic chairs for the third floor once procurement approves.",
+             "Hiring huddle: Malik schedules panel interviews for the data engineer role before payroll closes.",
+             "Board prep: Ines polishes the revenue slide while Tomas checks churn numbers with finance."]
+
+
+def _ext_file(path: Path) -> Path:
+    rows = [{"id": f"ext-{i}", "source": "real",
+             "messages": [{"role": "user", "content": t},
+                          {"role": "assistant", "content": json.dumps(
+                              {"items": [{"task": "follow up", "owner": None, "due": None, "priority": "low"}]})}]}
+            for i, t in enumerate(EXT_NOTES)]
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    return path
+
+
+def _frozen_project(capsys, tmp_path):
+    run(capsys, "init", "--spec", str(EXAMPLE_SPEC))
+    run(capsys, "data", "add", str(_write_rows(tmp_path / "real.jsonl", range(30))), "--source", "real")
+    run(capsys, "data", "freeze-golden", "--size", "12")
+
+
+def test_data_extend_golden_command(home, fake_launch, capsys, tmp_path):
+    _frozen_project(capsys, tmp_path)
+    pp = Paths(home).project("notes2json")
+    lock_bytes, core_bytes = pp.golden_lock.read_bytes(), pp.golden.read_bytes()
+    src = _ext_file(tmp_path / "ext1.jsonl")
+    env = run(capsys, "data", "extend-golden", "--file", str(src), "--tag", "ext1", "--dry-run")
+    assert env["status"] == "ok" and env["data"]["count"] == 3 and env["data"]["dry_run"], env
+    assert not pp.golden_ext("ext1").exists() and not any(
+        e.get("event") == "golden_extended" for e in read_jsonl(pp.ledger))
+    _set(home, state="decided", round=1, champion_round=None)
+    env = run(capsys, "data", "extend-golden", "--file", str(src), "--tag", "ext1",
+              "--provenance", "written blind by the user")
+    assert env["status"] == "ok", env
+    assert pp.golden_lock.read_bytes() == lock_bytes and pp.golden.read_bytes() == core_bytes
+    lock = read_json(pp.golden_ext_lock("ext1"))
+    assert lock["provenance"] == "written blind by the user" and lock["count"] == 3
+    ev = [e for e in read_jsonl(pp.ledger) if e.get("event") == "golden_extended"]
+    assert ev == [{"ts": ev[0]["ts"], "event": "golden_extended", "tag": "ext1", "count": 3, "sha256": lock["sha256"]}]
+    assert _project(home).state == "decided"  # the round's state is not touched
+    env = run(capsys, "data", "extend-golden", "--file", str(src), "--tag", "ext1")
+    assert env["status"] == "error" and env["error"]["code"] == "GOLDEN_EXT_EXISTS"
+    env = run(capsys, "data", "extend-golden", "--tag", "ext2")
+    assert env["error"]["code"] == "BAD_ARGS"
+    _set(home, state="training", active_job="train-x")
+    env = run(capsys, "data", "extend-golden", "--file", str(src), "--tag", "ext2")
+    assert env["error"]["code"] == "BUSY" and not pp.golden_ext("ext2").exists()
+
+
+def test_eval_champion_restores_state(home, fake_launch, capsys, tmp_path):
+    _frozen_project(capsys, tmp_path)
+    pp = Paths(home).project("notes2json")
+    _set(home, state="decided", round=2, champion_round=None)
+    env = run(capsys, "eval", "--champion")
+    assert env["error"]["code"] == "NO_CHAMPION" and fake_launch == []
+    _set(home, state="decided", round=2, champion_round=0)
+    env = run(capsys, "eval", "--champion")
+    assert env["error"]["code"] == "NOT_EXPORTED" and "baseline" in env["error"]["hint"] and fake_launch == []
+    write_json(pp.round_dir(0) / "export.json", {"ollama_model": "ftm-notes2json:r000", "chosen_quant": "Q8_0"})
+    write_json(pp.round_dir(0) / "eval" / "summary.json", {"n": 12, "round": 0})
+    assert not any("eval --champion" in a for a in run(capsys, "next")["next_actions"])
+    run(capsys, "data", "extend-golden", "--file", str(_ext_file(tmp_path / "e.jsonl")), "--tag", "ext1")
+    env = run(capsys, "next")  # the champion's eval predates the extension
+    assert env["data"]["champion_exam_outdated"] and any(a.startswith("the exam changed") and
+                                                          "ftm eval --champion" in a for a in env["next_actions"])
+
+    env = run(capsys, "eval", "--champion", "--samples", "2")
+    assert env["status"] == "running", env
+    job = fake_launch[-1]
+    assert job["kind"] == "eval" and job["round"] == 0 and job["args"] == {"samples": 2, "champion_reeval": True}
+    assert _project(home).state == "evaluating" and _project(home).round == 2
+    assert _finish(home, job) == "decided"  # back where it was, not `evaluated`
+    p = _project(home)
+    assert p.round == 2 and p.champion_round == 0 and p.active_job is None and p.pre_job_state is None
+
+    # a failed re-eval also returns to the state it started in
+    _set(home, state="judged")
+    run(capsys, "eval", "--champion")
+    assert _finish(home, fake_launch[-1], ok=False, error={"code": "OLLAMA_DOWN", "message": "down"}) == "judged"
+    # a worker that died after finishing the job: `ftm next` recovers without advancing the state
+    _set(home, state="rated", last_job=None)
+    run(capsys, "eval", "--champion")
+    job = {**fake_launch[-1], "status": "done"}
+    jobs.save_job_file(jobs.job_path(Paths(home), job["id"]), job)
+    run(capsys, "next")
+    assert _project(home).state == "rated"
+
+
+def test_eval_champion_waits_for_a_round_evaluated_on_the_old_exam(home, fake_launch, capsys, tmp_path):
+    from ftm.data import golden_versions
+    _frozen_project(capsys, tmp_path)
+    pp = Paths(home).project("notes2json")
+    write_json(pp.round_dir(0) / "export.json", {"ollama_model": "ftm-notes2json:r000", "chosen_quant": "Q8_0"})
+    write_json(pp.round_dir(0) / "eval" / "summary.json", {"n": 12, "round": 0})  # legacy: core only
+    write_json(pp.round_dir(1) / "eval" / "summary.json", {"n": 12, "round": 1, "golden_versions": golden_versions(pp)})
+    _set(home, state="evaluated", round=1, champion_round=0)
+    env = run(capsys, "data", "extend-golden", "--file", str(_ext_file(tmp_path / "e.jsonl")), "--tag", "ext1")
+    assert env["status"] == "ok" and not any("eval --champion" in a for a in env["next_actions"])
+    env = run(capsys, "next")
+    assert env["data"]["champion_exam_outdated"]
+    assert not any(a.startswith("the exam changed") for a in env["next_actions"])
+    assert any(a.startswith("after deciding round 1") for a in env["next_actions"])
+    for state, resume in (("evaluated", None), ("judged", None), ("rated", None), ("paused", "rated")):
+        _set(home, state=state, resume_state=resume)
+        env = run(capsys, "eval", "--champion")
+        assert env["error"]["code"] == "CANDIDATE_ON_OLD_EXAM" and "ftm decide" in env["error"]["hint"], state
+        assert fake_launch == [] and _project(home).state == state
+    # a candidate evaluated on the current exam can be compared with a re-evaluated champion
+    write_json(pp.round_dir(1) / "eval" / "summary.json", {"n": 15, "round": 1, "golden_versions": golden_versions(pp)})
+    _set(home, state="rated", resume_state=None)
+    assert any(a.startswith("the exam changed") for a in run(capsys, "next")["next_actions"])
+    assert run(capsys, "eval", "--champion")["status"] == "running"
+    _finish(home, fake_launch[-1])
+    # once the old-exam round is decided, the champion may be re-evaluated
+    write_json(pp.round_dir(1) / "eval" / "summary.json", {"n": 12, "round": 1, "golden_versions": {"core": "x"}})
+    _set(home, state="decided")
+    assert run(capsys, "eval", "--champion")["status"] == "running"
+
+
+def test_failed_champion_reeval_is_not_a_round_failure(home, fake_launch, capsys, tmp_path):
+    _frozen_project(capsys, tmp_path)
+    pp = Paths(home).project("notes2json")
+    write_json(pp.round_dir(0) / "export.json", {"ollama_model": "ftm-notes2json:r000", "chosen_quant": "Q8_0"})
+    down = {"code": "OLLAMA_DOWN", "message": "down"}
+    streak = {"kind": "eval", "round": 1, "code": "OLLAMA_DOWN", "count": 3}
+    _set(home, state="paused", round=1, champion_round=0, resume_state="exported",
+         pause_reason="repeated failure: OLLAMA_DOWN", failure_streak=streak)
+    run(capsys, "eval", "--champion")
+    assert _finish(home, fake_launch[-1], ok=False, error=down) == "paused"
+    p = _project(home)
+    assert p.resume_state == "exported" and p.failure_streak == streak and p.pause_reason.endswith("OLLAMA_DOWN")
+    assert p.last_job["code"] == "OLLAMA_DOWN" and p.last_job["round"] == 0
+    run(capsys, "resume")
+    assert _project(home).state == "exported"
+    # failures of the champion's re-eval never add up to a pause of the current round
+    _set(home, failure_streak={"kind": "eval", "round": 1, "code": "OLLAMA_DOWN", "count": 2})
+    for _ in range(3):
+        run(capsys, "eval", "--champion")
+        assert _finish(home, fake_launch[-1], ok=False, error=down) == "exported"
+    assert _project(home).failure_streak["count"] == 2
+    # nor does a failed job that `ftm next` recovers
+    run(capsys, "eval", "--champion")
+    job = {**fake_launch[-1], "status": "failed", "error": {"code": "MODEL_MISSING", "message": "gone"}}
+    jobs.save_job_file(jobs.job_path(Paths(home), job["id"]), job)
+    env = run(capsys, "next")
+    p = _project(home)
+    assert p.state == "exported" and p.failure_streak["count"] == 2 and p.last_job["round"] == 0
+    # the champion's missing model is not this round's: no re-export of round 1 up front
+    assert env["next_actions"][0].startswith("ftm eval") and "export --reexport" not in env["next_actions"][0]

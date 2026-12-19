@@ -618,3 +618,148 @@ def test_suggest_does_not_repeat_a_just_rejected_data_change():
     # after an accepted data round the targeted rule is still first
     ok_hist = [{"round": 1, "changes": {}, "accepted": True}]
     assert _s(failing, tel=falling, hist=ok_hist)["change"] == "targeted_data:check:owners"
+
+
+# ---- golden extensions ---------------------------------------------------------------------
+
+EXT_INPUTS = ["Standup recap: Priya owns the vendor contract renewal and wants legal review before March ends.",
+              "Retro summary: Omar will rewrite the onboarding checklist and pair with two new hires next sprint."]
+
+
+def _lock_core(pp):
+    write_json(pp.golden_lock, {"sha256": sha256_file(pp.golden), "count": 10,
+                                "ids": [g["id"] for g in read_jsonl(pp.golden)]})
+
+
+def _extend(pp, tmp_path):
+    from ftm.data import extend_golden
+    src = tmp_path / "ext1.jsonl"
+    write_jsonl(src, [{"id": f"x{i:03d}", "source": "real",
+                       "messages": [{"role": "user", "content": t}, {"role": "assistant", "content": f"ok ext {i}"}]}
+                      for i, t in enumerate(EXT_INPUTS)])
+    return extend_golden(pp, None, src, "ext1")
+
+
+def _ext_rows(r, passed=True):
+    return [{**out_row(i, output=f"ok r{r} x{i}", passed=(True, passed)), "id": f"x{i:03d}", "input": t,
+             "golden_set": "ext1"} for i, t in enumerate(EXT_INPUTS)]
+
+
+def _with_versions(pp, r, versions):
+    path = pp.round_dir(r) / "eval" / "summary.json"
+    write_json(path, {**read_json(path), "golden_versions": versions})
+
+
+def test_decide_refuses_mismatched_golden_versions_then_accepts_matched(tmp_path):
+    from ftm.data import golden_versions
+    paths, pp, _ = make_project(tmp_path, state="rated", n_golden=10)
+    _lock_core(pp)
+    _pool(pp)
+    client = FakeOllama({"ftm-demo:r000", "ftm-demo:r001"})
+    _round(pp, 0)
+    _decide(paths, pp, 0, client)  # champion: evaluated before the extension (legacy summary)
+    _extend(pp, tmp_path)
+    _round(pp, 1, cand_wins=True)
+    rows = [out_row(i, output=f"ok r1 {i}", passed=(True, i != 0)) for i in range(10)] + _ext_rows(1)
+    write_outputs(pp, 1, rows)
+    _with_versions(pp, 1, golden_versions(pp))
+    write_judgments(pp, 1, [judgment(i, 4, 4, (3, 3), "candidate") for i in range(10)]
+                    + [{**judgment(0, 4, 4, (3, 3), "champion"), "id": f"x{i:03d}"} for i in range(2)])
+    with pytest.raises(FtmError) as e:
+        _decide(paths, pp, 1, client)
+    assert e.value.code == "GOLDEN_MISMATCH" and "ftm eval --champion" in e.value.hint
+    assert e.value.next_actions == ["ftm eval --champion"]
+    assert not (pp.round_dir(1) / "metrics.json").exists() and not (pp.round_dir(1) / "decision.json").exists()
+    assert Project.load(pp).champion_round == 0 and client.copies == [("ftm-demo:r000", "ftm-demo:latest")]
+
+    # `ftm eval --champion` re-evaluated round 0 on the extended exam: now the rounds compare
+    write_outputs(pp, 0, [out_row(i, output=f"ok r0 {i}", passed=(True, i != 0)) for i in range(10)] + _ext_rows(0))
+    _with_versions(pp, 0, golden_versions(pp))
+    rep, project = _decide(paths, pp, 1, client)
+    assert rep["accepted"] and project.champion_round == 1
+    m = read_json(pp.round_dir(1) / "metrics.json")
+    assert m["golden_versions"] == golden_versions(pp) and m["n"] == 12
+    core, ext = m["by_golden_set"]["core"], m["by_golden_set"]["ext1"]
+    assert core["n"] == 10 and ext["n"] == 2 and ext["check_pass_rate"] == 1.0
+    assert core["pairwise"] == {"wins": 10, "losses": 0, "ties": 0, "sign_test_p": pytest.approx(0.001, abs=1e-3)}
+    assert ext["pairwise"]["losses"] == 2 and ext["win_rate"] == 0.0 and core["win_rate"] == 1.0
+    assert set(ext["by_source"]) == {"real"}
+
+
+def test_decide_recomputes_champion_metrics_after_its_reeval(tmp_path, monkeypatch):
+    from ftm.data import golden_versions
+    paths, pp, _ = make_project(tmp_path, state="rated", n_golden=10)
+    _lock_core(pp)
+    _pool(pp)
+    client = FakeOllama({"ftm-demo:r000", "ftm-demo:r001"})
+    _round(pp, 0)
+    _decide(paths, pp, 0, client)
+    assert read_json(pp.round_dir(0) / "metrics.json")["golden_versions"] == golden_versions(pp)
+    _extend(pp, tmp_path)
+    write_outputs(pp, 0, [out_row(i, output=f"ok r0 {i}") for i in range(10)] + _ext_rows(0, passed=False))
+    _with_versions(pp, 0, golden_versions(pp))
+    _round(pp, 1, cand_wins=True)
+    write_outputs(pp, 1, [out_row(i, output=f"ok r1 {i}") for i in range(10)] + _ext_rows(1))
+    _with_versions(pp, 1, golden_versions(pp))
+    seen = []
+    real = D.compute_metrics
+    monkeypatch.setattr(D, "compute_metrics", lambda pp_, spec_, r: seen.append(r) or real(pp_, spec_, r))
+    _decide(paths, pp, 1, client)
+    assert seen == [1, 0]  # round 0's metrics.json describes the old exam: recomputed, not reused
+
+
+def test_legacy_summary_counts_as_core_only(tmp_path):
+    from ftm.data import eval_golden_versions
+    paths, pp, _ = make_project(tmp_path, state="rated", n_golden=10)
+    _lock_core(pp)
+    core = read_json(pp.golden_lock)["sha256"]
+    _pool(pp)
+    client = FakeOllama({"ftm-demo:r000", "ftm-demo:r001"})
+    _round(pp, 0)
+    _decide(paths, pp, 0, client)
+    _round(pp, 1, cand_wins=True)
+    _with_versions(pp, 1, {"core": core})  # new-style summary, same exam as the legacy champion's
+    assert eval_golden_versions(pp, 0, read_json(pp.round_dir(0) / "eval" / "summary.json")) == {"core": core}
+    rep, _ = _decide(paths, pp, 1, client)
+    assert rep["accepted"]
+    # a legacy summary takes the core sha its round's data was built against, when there is a manifest
+    s1 = pp.round_dir(1) / "eval" / "summary.json"
+    write_json(s1, {k: v for k, v in read_json(s1).items() if k != "golden_versions"})
+    write_json(pp.round_dir(1) / "data_manifest.json", {"golden_sha256": "f" * 64})
+    assert eval_golden_versions(pp, 1, {"n": 10}) == {"core": "f" * 64}
+    _round(pp, 2, cand_wins=True)
+    _with_versions(pp, 2, {"core": core})
+    with pytest.raises(FtmError) as e:  # round 1 (champion now) was built against another core
+        _decide(paths, pp, 2, client)
+    assert e.value.code == "GOLDEN_MISMATCH"
+
+
+def test_feedback_never_quotes_extension_inputs(tmp_path):
+    paths, pp, _ = make_project(tmp_path, state="rated", n_golden=10)
+    _lock_core(pp)
+    _pool(pp)
+    _extend(pp, tmp_path)
+    _round(pp, 0)  # outputs cover the core items only, so the extension inputs come from the exam files
+    append_jsonl(pp.usage_ratings, {"output_id": "u1", "ts": "2999-01-01T00:00:00Z", "rating": 2,
+                                    "comment": f"see {EXT_INPUTS[0]}", "correction": ""})
+    _decide(paths, pp, 0, FakeOllama())
+    text = (pp.round_dir(0) / "feedback.md").read_text(encoding="utf-8")
+    assert EXT_INPUTS[0] not in text and EXT_INPUTS[0][:40] not in text and "[...]" in text
+    assert D.gather_data_stats(pp, [])["golden"] == 12
+
+
+def test_data_stats_fallback_subtracts_only_core_items(tmp_path, monkeypatch):
+    _, pp, _ = make_project(tmp_path, n_golden=10)
+    golden = read_jsonl(pp.golden)
+    extra = [{"id": f"r{i}", "source": "real", "messages": [{"role": "user", "content": f"unrelated request {i}"},
+                                                            {"role": "assistant", "content": "ok"}]}
+             for i in range(20)]
+    write_jsonl(pp.source_dir("real") / "notes.jsonl", golden + extra)  # core rows stay in the data files
+    _lock_core(pp)
+    _extend(pp, tmp_path)  # extension rows live in data/golden_ext1.jsonl, outside the raw counts
+
+    def broken(pp_):
+        raise FtmError("GOLDEN_TAMPERED", "x")
+    monkeypatch.setattr("ftm.data.data_stats", broken)
+    stats = D.gather_data_stats(pp, [])
+    assert stats["pool_total"] == 20 and stats["golden"] == 12

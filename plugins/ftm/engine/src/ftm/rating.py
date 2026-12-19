@@ -221,7 +221,8 @@ def record_ratings(pp: ProjectPaths, round: int, file: Path | None = None, skip:
 
     feedback_file = None
     if recorded:
-        golden = {str(g.get("id")): g for g in read_jsonl(pp.golden) if isinstance(g, dict)}
+        from .data import read_golden_rows
+        golden = {str(g.get("id")): g for g in read_golden_rows(pp)}  # core + extension items
         fb_rows = correction_records(existing, outputs, golden, round)
         target = pp.source_dir("feedback") / f"{round_name(round)}-ratings.jsonl"
         if fb_rows:

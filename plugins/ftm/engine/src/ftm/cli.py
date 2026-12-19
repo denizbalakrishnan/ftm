@@ -256,6 +256,26 @@ def cmd_data(args) -> Envelope:
         project.save(pp)
         return Envelope(summary=f"Froze {rep.get('count')} golden items.", data=rep,
                         next_actions=[f"{CMD} baseline {_p(project)}"])
+    if args.action == "extend-golden":
+        if project.state in RUNNING_STATES:
+            raise FtmError("BUSY", "A job is running; extend the exam after it finishes.", retryable=True,
+                           next_actions=[f"{CMD} job wait {project.active_job}"] if project.active_job else [])
+        src = args.file or args.path
+        if not src or not args.tag:
+            raise FtmError("BAD_ARGS", "extend-golden needs --file <items.jsonl> and --tag extN.",
+                           hint="e.g. `ftm data extend-golden --file exam_ext1.jsonl --tag ext1 --dry-run`.")
+        rep = D.extend_golden(pp, spec, Path(src), args.tag, dry_run=args.dry_run, provenance=args.provenance)
+        if args.dry_run:
+            return Envelope(summary=f"Dry run: {rep['count']} item(s) would become golden extension {args.tag} "
+                            f"({len(rep['warnings'])} warning(s)).", data=rep,
+                            next_actions=[f"{CMD} data extend-golden --file {src} --tag {args.tag} {_p(project)}"])
+        ledger_append(pp, {"event": "golden_extended", "tag": args.tag, "count": rep["count"],
+                           "sha256": rep["sha256"]})
+        nxt = [f"{CMD} eval --champion {_p(project)}"] if project.champion_round is not None \
+            and _champion_reeval_blocker(pp, project) is None else []
+        return Envelope(summary=f"Extended the exam with {rep['count']} item(s) as {args.tag} (separately locked).",
+                        data=rep, next_actions=nxt + [f"{CMD} next {_p(project)}"],
+                        artifacts=[rep["golden"], rep["lock"]])
     if args.action == "build":
         r = _round_arg(args, project)
         _check_round(project, r)
@@ -387,13 +407,63 @@ def cmd_export(args) -> Envelope:
 
 def cmd_eval(args) -> Envelope:
     paths, project, pp = _proj(args)
-    r = _round_arg(args, project)
-    _check_round(project, r)
-    project.require("exported", action="evaluate")
     samples = getattr(args, "samples", None)
     if samples is not None and samples < 1:
         raise FtmError("BAD_ARGS", "--samples must be at least 1.", hint="Omit --samples for the default.")
-    return _start(paths, project, pp, "eval", r, {} if samples is None else {"samples": int(samples)})
+    extra = {} if samples is None else {"samples": int(samples)}
+    if getattr(args, "champion", False):
+        return _eval_champion(paths, project, pp, extra)
+    r = _round_arg(args, project)
+    _check_round(project, r)
+    project.require("exported", action="evaluate")
+    return _start(paths, project, pp, "eval", r, extra)
+
+
+def _eval_champion(paths: Paths, project: Project, pp, extra: dict) -> Envelope:
+    """Re-evaluate the champion on the current exam (after `ftm data extend-golden`) without moving the
+    round's state: the job returns to the state it started in (like `export --reexport`)."""
+    from .evaluate import exported_model
+    if project.state in RUNNING_STATES:
+        raise FtmError("BUSY", f"A {project.state} job is running ({project.active_job}).",
+                       hint="Re-evaluate the champion after it finishes.", retryable=True,
+                       next_actions=[f"{CMD} job wait {project.active_job}"])
+    champ = project.champion_round
+    if champ is None:
+        raise FtmError("NO_CHAMPION", f"Project '{project.name}' has no champion yet.",
+                       hint="The champion is set by `ftm decide` (round 0, the baseline, is the first one); "
+                            "until then there is nothing to re-evaluate.", next_actions=[f"{CMD} next {_p(project)}"])
+    try:
+        exported_model(pp, champ)
+    except FtmError as e:
+        hint = ("The baseline's export record is gone, so its model cannot be named. Re-run the baseline "
+                "only in a new project; here, let the next accepted round become the champion."
+                if champ == 0 else
+                f"Champion round {champ} has no export.json naming its Ollama model; restore it from a backup.")
+        raise FtmError("NOT_EXPORTED", f"Champion round {champ} has no exported model to re-evaluate.",
+                       hint=hint, next_actions=[f"{CMD} next {_p(project)}"]) from e
+    blocker = _champion_reeval_blocker(pp, project)
+    if blocker:
+        raise FtmError("CANDIDATE_ON_OLD_EXAM", blocker,
+                       hint=f"Finish round {project.round} on the exam it was evaluated on (judge, rate, `ftm decide`); "
+                            "re-evaluating the champion now would make the two rounds incomparable. Then run "
+                            "`ftm eval --champion`.", next_actions=[f"{CMD} next {_p(project)}"])
+    return _start(paths, project, pp, "eval", champ, {**extra, "champion_reeval": True})
+
+
+def _champion_reeval_blocker(pp, project: Project) -> str | None:
+    """Why `ftm eval --champion` must wait, or None: the current round was evaluated on an older exam and
+    still awaits its decision against the champion's matching eval."""
+    from .data import eval_golden_versions, eval_summary, golden_versions
+    state = project.resume_state if project.state == "paused" else project.state
+    r = project.round
+    if r == project.champion_round or state not in ("evaluated", "judged", "rated"):
+        return None
+    if not (pp.round_dir(r) / "eval" / "summary.json").exists():
+        return None
+    if eval_golden_versions(pp, r, eval_summary(pp, r)) == golden_versions(pp):
+        return None
+    return (f"Round {r} ({state}) was evaluated before the exam changed; its decision compares it with the "
+            "champion's eval on that same exam.")
 
 
 def cmd_judge(args) -> Envelope:
@@ -521,13 +591,14 @@ def _recover_stale(paths: Paths, project: Project, pp) -> dict | None:
                 "error": {"code": "NO_JOB", "message": e.message}}
     kind = st.get("kind")
     if st.get("status") in ("stale", "failed", "cancelled") and project.state in RUNNING_STATES:
+        from . import jobs
         project.end_job(kind, ok=False, detail=f"recovered ({st.get('status')})", error=st.get("error"),
-                        job_id=st.get("id"))
+                        job_id=st.get("id"), other_round=jobs.other_round(st))
         project.save(pp)
     elif st.get("status") == "done" and project.state in ("training", "exporting", "evaluating"):
-        if (kind == "train" and (st.get("args") or {}).get("smoke")) or \
-                (kind == "export" and (st.get("args") or {}).get("reexport")):
-            # pipeline check only: never advance to `trained` (see jobs.release_project)
+        from . import jobs
+        if jobs.keeps_state(st):
+            # smoke / reexport / champion re-eval: never advance the state (see jobs.release_project)
             project.set_state(project.pre_job_state or "data_built", f"{kind} job done (recovered; state kept)")
             project.active_job = None
             project.pre_job_state = None
@@ -593,6 +664,15 @@ def cmd_next(args) -> Envelope:
     data = {"project": project.name, "state": s, "round": r, "champion_round": project.champion_round,
             "consecutive_rejections": project.consecutive_rejections, "pause_reason": project.pause_reason}
     nxt = list(actions.get(s, []))
+    champ = project.champion_round
+    if champ is not None and (pp.round_dir(champ) / "eval" / "summary.json").exists():
+        from .data import eval_golden_versions, eval_summary, golden_versions
+        if eval_golden_versions(pp, champ, eval_summary(pp, champ)) != golden_versions(pp):
+            data["champion_exam_outdated"] = True
+            if _champion_reeval_blocker(pp, project) is None:
+                nxt.append(f"the exam changed since the champion's eval (extend-golden): {CMD} eval --champion {p}")
+            else:  # the round under way must be decided on the old exam first
+                nxt.append(f"after deciding round {r} on the exam it was evaluated on: {CMD} eval --champion {p}")
     lj = project.last_job  # set when a job fails / is cancelled / goes stale; cleared when a job starts
     if lj:
         err = {"code": lj.get("code"), "message": lj.get("message"), "hint": lj.get("hint")}
@@ -600,7 +680,8 @@ def cmd_next(args) -> Envelope:
             "stale" if lj.get("code") == "STALE" else "failed"
         data["last_job_error"] = {**lj, "status": status_, "error": err,
                                   "log_tail": _log_tail(paths, lj.get("id"))}
-        if lj.get("code") in ("MODEL_MISSING", "NOT_EXPORTED") and s in ("exported", "evaluated", "judged", "rated"):
+        if lj.get("code") in ("MODEL_MISSING", "NOT_EXPORTED") and s in ("exported", "evaluated", "judged", "rated") \
+                and lj.get("round") in (None, r):  # not a champion re-eval's failure
             nxt = [reexport] + [a for a in nxt if not a.endswith(reexport)]
         if s in ("round_planned", "data_built"):
             nxt.append(f"if this round's plan causes the failure, re-plan it: "
@@ -779,12 +860,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true",
                    help="move an existing project to projects/<name>.old-<stamp> and start a fresh one")
     p = add("data", cmd_data, "manage data")
-    p.add_argument("action", choices=["add", "stats", "freeze-golden", "build"])
+    p.add_argument("action", choices=["add", "stats", "freeze-golden", "extend-golden", "build"])
     p.add_argument("path", nargs="?")
     p.add_argument("--source", choices=["real", "synthetic", "feedback"], default="real")
     p.add_argument("--round", type=int, default=None)
     p.add_argument("--size", type=int, default=None)
     p.add_argument("--force", action="store_true")
+    p.add_argument("--file", default=None, help="extend-golden: JSONL of new exam items")
+    p.add_argument("--tag", default=None, help="extend-golden: extension tag (ext1, ext2, ...)")
+    p.add_argument("--dry-run", action="store_true", help="extend-golden: check only, write nothing")
+    p.add_argument("--provenance", default=None, help="extend-golden: who wrote the items and how")
     add("baseline", cmd_baseline, "round 0: export + evaluate the untuned base model")
     p = add("plan", cmd_plan, "plan the next round (one change + hypothesis); in round_planned/data_built "
             "re-plan the current round")
@@ -802,6 +887,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--smoke", action="store_true")
             p.add_argument("--max-steps", type=int, default=None)
         if name == "eval":
+            p.add_argument("--champion", action="store_true",
+                           help="re-evaluate the champion on the current exam (after extend-golden); the "
+                                "project state is kept and the old eval moves to eval.prev-*")
             p.add_argument("--samples", type=int, default=None,
                            help=f"answers per golden item when sampling (default {defaults.EVAL_SAMPLES}, "
                                 f"max {defaults.EVAL_SAMPLES_MAX}; always 1 at temperature 0)")
