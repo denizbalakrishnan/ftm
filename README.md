@@ -163,10 +163,11 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
 | r008 | resumed; r004's exact data with each real row repeated 3× (`real_repeat=3`, real share 12% → 29%) | 62.5%* | 0.75 | 0.836 | 48.8% | rejected: real-note win rate 50%, not the ≥ 60% predicted |
 | r009 | r004's data with one label rule fixed: the 38 `owner: null` items dropped from 33 synthetic rows (the user's real notes never list an unowned line as a task) | 69.2%* | 0.78 | 0.858 | 56.3% | **accepted** (new champion) |
 | r010 | r009's data with 15 hedged offers ("X might do Y if time, optional") no longer labelled as tasks | 67.5%* | 0.78 | 0.857 | 48.8% | rejected: 33 of 40 notes tied; too small a change to show |
+| r011 | r009's exact data and order, trained for 3 epochs instead of 2 | 73.3%* | 0.79 | 0.867 | 55.0% | **accepted** (new champion), exactly on the 55% bar |
 
 \* mean over 3 sampled answers per item; earlier rounds scored one answer.
 
-- Training used QLoRA r16, seq 768 (fitted to the longest row) and batch 1 × 16: 44-71 min per
+- Training used QLoRA r16, seq 768 (fitted to the longest row) and batch 1 × 16: 44-86 min per
   round at 73-80 s/step, with a peak of 2.6 of 4 GB VRAM. The same GPU also drives a 3440×1440
   desktop, so only 2.6-3.1 GB was free; from round 3 on, the engine sized each run from the peak
   memory measured earlier and trained at full speed. Export is Q8_0, fully on GPU, at about 70-86
@@ -201,6 +202,14 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
   beat the champion. Round 10 applied the same method to a smaller conflict (15 of 870 labels).
   The judges tied 33 of 40 notes, and it was rejected. A reboot killed its first training run at
   step 42 of 46; the engine marked the job stale and the round was retrained from the start.
+- Round 11 kept r009's data and row order and added a third epoch (69 steps, 86 min). The engine
+  had been counting the loss drop in epoch 2 as a sign of under-training, but that drop comes from
+  seeing the same rows again, so `feedback.md` now labels it as replay and the engine no longer
+  suggests an extra epoch from it. The case for a third epoch came from round 3 instead, where
+  less training did worse. Owner checks rose to 73% (73% on real notes, 75% on synthetic) and the
+  judges gave 11 wins, 7 losses and 22 ties (sign test p = 0.24), which is exactly the 55% bar.
+  Over-extraction failures stayed at 5, the limit set before training. More training helped, but
+  by a margin that 40 golden notes can barely show.
 - In a real Claude Code session the plugin loads (3 skills, 2 agents, 4 MCP tools), the MCP `ask`
   tool answers through the champion, and `rate_output` feeds the next round's feedback.
 - Linux, macOS/Apple Silicon, GPUs above 4 GB and Claude Desktop integration have not been tested
