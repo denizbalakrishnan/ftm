@@ -298,7 +298,7 @@ def test_feedback_sections_and_no_verbatim_golden_inputs(tmp_path):
     write_json(pp.round_dir(1) / "plan.json", {"round": 1, "hypothesis": "more data helps", "changes": {}})
     write_json(pp.round_dir(1) / "telemetry.json", {"peak_vram_mb": 3500, "vram_total_mb": 4096, "oom_retries": 0,
                                                      "train_seconds": 600, "final_loss": 0.9,
-                                                     "loss_curve": [[i, 2.0 - i * 0.01] for i in range(20)]})
+                                                     "loss_curve": [[i, 2.0 - i * 0.08] for i in range(20)]})
     write_json(pp.round_dir(1) / "export.json", {"chosen_quant": "Q5_K_M"})
     led = read_jsonl(pp.ledger)
     append_jsonl(pp.usage_ratings, {"output_id": "u-old", "ts": "2000-01-01T00:00:00Z", "rating": 1,
@@ -322,6 +322,9 @@ def test_feedback_sections_and_no_verbatim_golden_inputs(tmp_path):
     assert "too formal for me" in text and "ancient comment" not in text
     assert "1 correction(s)" in text
     assert "Q5_K_M" in text and "85%" in text
+    # the train-loss line: a steep tail in a (default) 2-epoch run is reported as replay, not under-training
+    assert "- train loss: last-quarter mean 0.640, 38% lower than the quarter before (2 pass(es)" in text
+    assert "re-sees rows already trained on" in text
     # usage correction since the last round drives the suggestion
     assert rep["suggestion"]["change"] == "add_feedback_rows"
     assert rep["suggestion"]["hypothesis"] in text
@@ -389,12 +392,45 @@ def test_suggest_training_dynamics():
     rising = {**TEL, "loss_curve": [[i, 1.0 - 0.04 * i] for i in range(15)] + [[15 + i, 1.0] for i in range(5)]}
     s = _s(tel=rising)
     assert s["change"] == "lr*0.5" and s["changes"] == {"learning_rate": 1e-4}
-    falling = {**TEL, "loss_curve": [[i, 2.0 - 0.08 * i] for i in range(20)]}
+    # a 1-epoch run whose loss is still falling, well above the overfit level: under-trained
+    falling = {**TEL, "loss_curve": [[i, 2.0 - 0.08 * i] for i in range(20)],
+               "train_config": {**TEL["train_config"], "epochs": 1}}
     s = _s(tel=falling)
-    assert s["change"] == "epochs+1" and s["changes"] == {"epochs": 3}
+    assert s["change"] == "epochs+1" and s["changes"] == {"epochs": 2}
     # same change already tried and rejected -> next rule
-    s = _s(tel=falling, hist=[{"round": 1, "changes": {"epochs": 3}, "accepted": False}])
+    s = _s(tel=falling, hist=[{"round": 1, "changes": {"epochs": 2}, "accepted": False}])
     assert s["change"] != "epochs+1"
+    # the same curve in a 2-epoch run: the last quarter re-sees trained rows, so the drop is replay, not underfit
+    replayed = {**falling, "train_config": {**TEL["train_config"], "epochs": 2}}
+    sig = D._loss_signals(replayed["loss_curve"], 2)
+    assert not sig["underfit"] and sig["replay_drop"] and sig["tail_drop"] >= 0.10
+    assert _s(tel=replayed)["change"] != "epochs+1"
+    # epochs and lr come from telemetry when train_config lacks them (real telemetry.json has them at top level);
+    # values that differ from the defaults (2 epochs, 2e-4) prove the fallback is read
+    no_cfg = {**falling, "train_config": {}, "epochs": 1}
+    s = _s(tel=no_cfg)
+    assert s["change"] == "epochs+1" and s["changes"] == {"epochs": 2}
+    rising_lr = {**rising, "train_config": {}, "learning_rate": 1e-4}
+    assert _s(tel=rising_lr)["changes"] == {"learning_rate": 5e-5}
+    # max_steps caps the run: passes = steps / ceil(rows / 16). 40 steps on 1000 rows (63 steps/epoch) stay inside
+    # epoch 1, so a real tail drop counts even with epochs=2, but an epochs change would be a no-op -> not suggested
+    capped = {**falling, "train_config": {}, "epochs": 2, "max_steps": 40, "steps": 40, "rows": 1000}
+    assert D._passes(capped, 2) < 1
+    assert D._loss_signals(capped["loss_curve"], D._passes(capped, 2))["underfit"]
+    assert _s(tel=capped)["change"] != "epochs+1"
+    # 100 steps on 300 rows (19 steps/epoch) is ~5 passes although epochs=1: replay, not underfit
+    many = {**falling, "train_config": {}, "epochs": 1, "max_steps": 100, "steps": 100, "rows": 300}
+    assert D._passes(many, 1) > 5 and D._loss_signals(many["loss_curve"], D._passes(many, 1))["replay_drop"]
+    # a 1-epoch run already below the overfit level is not under-trained, however steep the tail
+    low = {**falling, "loss_curve": [[i, 0.3 - 0.012 * i] for i in range(20)]}
+    sig = D._loss_signals(low["loss_curve"], 1)
+    assert sig["tail_drop"] >= 0.10 and sig["tail_mean"] < 0.15 and not sig["underfit"]
+    # round 10 of the demo: 2 epochs, tail mean 0.109 after a 19% drop inside epoch 2 -> no epochs+1
+    r010 = [0.97, 0.79, 0.77, 0.6, 0.45, 0.33, 0.27, 0.24, 0.2, 0.21, 0.19, 0.18, 0.17, 0.16, 0.17, 0.15,
+            0.16, 0.14, 0.15, 0.15, 0.14, 0.13, 0.14, 0.12, 0.13, 0.14, 0.12, 0.14, 0.13, 0.14, 0.11, 0.13,
+            0.12, 0.13, 0.14, 0.11, 0.12, 0.13, 0.11, 0.11, 0.12, 0.11, 0.1, 0.1, 0.1, 0.08]
+    sig = D._loss_signals([[i + 1, v] for i, v in enumerate(r010)], 2)
+    assert not sig["underfit"] and sig["tail_mean"] < 0.15
     # round 7 of the demo: per-step loss flat around 0.12 with +-30% batch noise and a last step at
     # 0.069; quarter means 0.125 -> 0.121 (3%), so it is converged, not undertrained
     r007 = [0.165, 0.13, 0.105, 0.117, 0.124, 0.099, 0.122, 0.117, 0.09, 0.139, 0.128, 0.157, 0.132, 0.069]
@@ -572,7 +608,8 @@ def test_suggest_does_not_repeat_a_just_rejected_data_change():
     failing = {**M, "by_check": {"max_chars": 1.0, "owners": 0.6}}
     hist = [{"round": 1, "changes": {}, "accepted": True}, {"round": 2, "changes": {}, "accepted": False}]
     # with a training signal: the training rule wins instead of more of the same data
-    falling = {**TEL, "loss_curve": [[i, 2.0 - 0.08 * i] for i in range(20)]}
+    falling = {**TEL, "loss_curve": [[i, 2.0 - 0.08 * i] for i in range(20)],
+               "train_config": {**TEL["train_config"], "epochs": 1}}
     s = _s(failing, tel=falling, hist=hist)
     assert s["change"] == "epochs+1"
     # nothing else applies: the fallback is data again, but it says to change the kind of data

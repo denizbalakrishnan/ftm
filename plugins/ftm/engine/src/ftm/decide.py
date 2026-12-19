@@ -19,6 +19,7 @@ candidate's model is removed right away (it can never become champion; keeping i
 
 from __future__ import annotations
 
+import math
 import re
 import shutil
 from pathlib import Path
@@ -183,7 +184,17 @@ def safe_snippet(text: Any, forbidden: set[tuple[str, ...]], limit: int = defaul
 # ---- suggestion -----------------------------------------------------------------------------
 
 
-def _loss_signals(curve: Any) -> dict[str, Any]:
+def _passes(t: dict[str, Any], epochs: int) -> float:
+    """How many passes over the data the run made: `epochs`, unless `max_steps` capped it (then HF ignores
+    num_train_epochs and the passes are steps / steps-per-epoch)."""
+    max_steps, steps, rows = _num(t.get("max_steps")), _num(t.get("steps")), _num(t.get("rows"))
+    eff = (_num(t.get("batch_size")) or 1) * (_num(t.get("grad_accum")) or 1)
+    if max_steps and max_steps > 0 and steps and rows and eff:
+        return steps / math.ceil(rows / eff)
+    return float(epochs)
+
+
+def _loss_signals(curve: Any, epochs: float = 1) -> dict[str, Any]:
     pts = [(float(s), float(l)) for s, l in (curve or []) if isinstance(l, (int, float))] if isinstance(curve, list) else []
     if len(pts) < 4:
         return {"underfit": False, "unstable": False}
@@ -200,8 +211,17 @@ def _loss_signals(curve: Any) -> dict[str, Any]:
     head = losses[:-q]
     best_before = min(sum(head[i:i + q]) / q for i in range(len(head) - q + 1))
     unstable = tail_mean > losses[0] or (best_before > 0 and tail_mean > 1.25 * best_before)
-    return {"underfit": drop >= defaults.SUGGEST_UNDERFIT_DROP, "unstable": unstable, "tail_drop": round(drop, 3),
-            "tail_mean": round(tail_mean, 5)}
+    # In a run of 2+ epochs the last quarter lies after epoch 1: the model re-sees rows it already trained on, at
+    # the lowest learning rate, so the train loss falls there whatever the training state, and by how much depends
+    # on which batches the seeded shuffle puts last (rounds on the same pool and seed repeat the same per-step
+    # losses). Without a held-out loss that drop says nothing about under-training: feedback.md reports it, the
+    # suggestion does not act on it. A tail already below the overfit threshold is not under-trained either (the
+    # two rules must not disagree). `epochs` is the number of passes the run made (see _passes).
+    replay = epochs > 1
+    underfit = (not replay and drop >= defaults.SUGGEST_UNDERFIT_DROP
+                and tail_mean >= defaults.SUGGEST_OVERFIT_LOSS)
+    return {"underfit": underfit, "unstable": unstable, "tail_drop": round(drop, 3),
+            "tail_mean": round(tail_mean, 5), "replay_drop": replay and drop >= defaults.SUGGEST_UNDERFIT_DROP}
 
 
 _COUNTS_RE = re.compile(r"\((\d+) values vs (\d+) in reference\)")
@@ -274,7 +294,9 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
                            (targeted_data:check:<name>:extra|missing|wrong).
       7. epochs-1          worse than the champion and final loss < SUGGEST_OVERFIT_LOSS (overfit).
       8. lr*0.5            loss curve rose at the end / diverged.
-      9. epochs+1          loss still fell >= SUGGEST_UNDERFIT_DROP over the last quarter.
+      9. epochs+1          a 1-epoch run whose loss still fell >= SUGGEST_UNDERFIT_DROP over the last quarter
+                           and is not below SUGGEST_OVERFIT_LOSS (after epoch 1 the train loss falls on re-seen
+                           rows, so a multi-epoch tail drop is reported as replay_drop, not acted on).
      10. targeted_data     weakest rubric axis mean < SUGGEST_WEAK_RUBRIC.
      11. rank_up           two rejections in a row and VRAM headroom (< VRAM_STEP_UP_BELOW): r x2.
      12. targeted_data     fallback: more rows like the lowest-scoring items.
@@ -359,14 +381,17 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
                         f"({_pct(1 - worst[1])} of eval answers fail).")
             if r:
                 return r
-        epochs = int(cfg.get("epochs") or defaults.EPOCHS)
-        lr = float(cfg.get("learning_rate") or defaults.LEARNING_RATE)
-        signals = _loss_signals(t.get("loss_curve"))
+        epochs = int(cfg.get("epochs") or t.get("epochs") or defaults.EPOCHS)
+        lr = float(cfg.get("learning_rate") or t.get("learning_rate") or defaults.LEARNING_RATE)
+        signals = _loss_signals(t.get("loss_curve"), _passes(t, epochs))
+        # with max_steps set, HF ignores num_train_epochs, so an epochs change would be a no-op round
+        epochs_matter = not ((_num(t.get("max_steps")) or 0) > 0 or (_num(cfg.get("max_steps")) or 0) > 0)
         # the last quarter's mean loss when there is a curve; the last step alone is batch noise
         final_loss = _num(signals.get("tail_mean")) if signals.get("tail_mean") is not None else _num(t.get("final_loss"))
         champ_score = (champion_metrics or {}).get("score")
         if (champ_score is not None and score is not None and score < champ_score - defaults.SCORE_MARGIN
-                and final_loss is not None and final_loss < defaults.SUGGEST_OVERFIT_LOSS and epochs > 1):
+                and final_loss is not None and final_loss < defaults.SUGGEST_OVERFIT_LOSS and epochs > 1
+                and epochs_matter):
             r = out("epochs-1", {"epochs": epochs - 1}, f"Training {epochs - 1} epoch(s) instead of {epochs} "
                     f"reduces overfitting and lifts the score above the champion's {_f(champ_score)}.",
                     f"Final train loss {_f(final_loss)} is very low while the score fell below the champion's.")
@@ -378,7 +403,7 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
                     "The loss rose at the end of training (or ended above where it started): the step size is too large.")
             if r:
                 return r
-        if signals["underfit"] and epochs < defaults.SUGGEST_MAX_EPOCHS:
+        if signals["underfit"] and epochs < defaults.SUGGEST_MAX_EPOCHS and epochs_matter:
             r = out("epochs+1", {"epochs": epochs + 1}, f"Training {epochs + 1} epochs instead of {epochs} "
                     f"lowers the loss further and lifts the score above {score_s}.",
                     f"Loss was still falling ({_pct(signals.get('tail_drop'))} over the last quarter): undertrained.")
@@ -693,6 +718,16 @@ def render_feedback(ctx: dict[str, Any]) -> str:
         L.append(f"- OOM retries: {t.get('oom_retries', 'n/a')}; train time: {_f(_num(t.get('train_seconds')), 0)} s; "
                  f"precision {t.get('precision', 'n/a')}, seq_len {t.get('seq_len', 'n/a')}, batch "
                  f"{t.get('batch_size', 'n/a')} x {t.get('grad_accum', 'n/a')}, LoRA r {t.get('lora_r', 'n/a')}")
+        passes = _passes(t, int(_num(t.get("epochs")) or defaults.EPOCHS))
+        sig = _loss_signals(t.get("loss_curve"), passes)
+        if sig.get("tail_mean") is not None:
+            line = (f"- train loss: last-quarter mean {sig['tail_mean']:.3f}, "
+                    f"{_pct(abs(sig['tail_drop']))} {'lower' if sig['tail_drop'] >= 0 else 'higher'} than the quarter "
+                    f"before ({passes:g} pass(es) over the data)")
+            if sig.get("replay_drop"):
+                line += ("; that stretch re-sees rows already trained on, so a falling loss there is expected and "
+                         "is not a sign of under-training")
+            L.append(line)
     else:
         L.append("- training: none this round (no telemetry.json; baseline or untrained model)")
     L.append("")

@@ -45,7 +45,7 @@ Then choose exactly one change. If you deviate from the suggestion, say why in o
 | One rubric axis lowest, judge evidence shows a consistent mistake | data: rows whose inputs provoke that mistake, with correct outputs | "Rows covering <mistake> raise <axis>." |
 | Synthetic quality ≫ real quality (gap > 0.15) | data: regenerate synthetic rows closer to real inputs (length, noise, style), or add real rows | "Real-like synthetic data closes the real/synthetic gap." |
 | Corrections from real usage (MCP `rate_output`) available and the model repeats corrected mistakes (spot-check corrections on golden items are never trained on) | data: build again (feedback rows are folded in) plus 20-40 similar rows | "User corrections teach <behaviour>." |
-| Training loss still falling at the end, metrics improved last round | hyperparameter: `epochs` +1 | "One more epoch improves quality without overfitting." |
+| A 1-epoch run whose loss was still clearly falling at the end (feedback.md "train loss" line, window means) and is above ~0.15, metrics improved last round. After epoch 1 the loss always falls because the run re-sees trained rows; that is not a reason to add an epoch | hyperparameter: `epochs` +1 | "One more epoch improves quality without overfitting." |
 | Loss very low, golden quality fell or outputs parrot training phrasing | hyperparameter: `epochs` -1 (or `learning_rate` × 0.5) | "Less training reduces overfitting." |
 | Loss noisy or spiking, NaN, or quality unstable between rounds | hyperparameter: `learning_rate` × 0.5 | "A lower learning rate stabilises training." |
 | Many rows, varied task, quality plateaued with data changes | hyperparameter: `lora_r` ×2 (and `lora_alpha` ×2) | "More adapter capacity fits the task better." |
