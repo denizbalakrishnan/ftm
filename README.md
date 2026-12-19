@@ -10,7 +10,33 @@ It is a [Claude Code](https://code.claude.com) plugin: three skills (`/ftm:start
 `/ftm:improve`, `/ftm:status`), two agents (`ftm:judge`, `ftm:data-generator`), an MCP server, and
 a Python engine that trains, exports and evaluates the models.
 
+## Who it's for
+
+ftm makes sense when you have one narrow, repeated task and one of these matters more than the
+last bit of quality:
+
+- Privacy. The tuned model runs on your machine through Ollama, so the text you send it at use
+  time stays local. (Building the dataset does go through Claude; see
+  [Privacy](#privacy-what-goes-to-claude).)
+- Volume and cost. There is no per-request charge, so it suits jobs like tagging support tickets
+  or pulling fields out of invoices thousands of times.
+- Your own conventions. The model learns how you label things from your examples: who counts as
+  the owner, what counts as urgent, what to leave out.
+- Speed and offline use. On a GTX 1650 the demo model answers at about 70 tokens per second, with
+  no network needed.
+- Delegation. Claude can hand routine calls to your model over MCP instead of doing them itself.
+
+It is a poor fit for tasks that need broad knowledge or multi-step reasoning, since a 1.7B model
+is narrow. It is also a poor fit for tasks you do now and then, where asking Claude directly is
+simpler, and for tasks where you have no examples or no way to check an answer, because the loop
+needs both to measure progress.
+
+Expect a general model such as Claude to do better on most tasks, likely including the demo task
+below; that comparison was not measured. ftm pays off when privacy, cost, volume or offline use
+outweigh that gap.
+
 ## Contents
+- [Who it's for](#who-its-for)
 - [Requirements](#requirements)
 - [Install](#install)
 - [Quickstart](#quickstart)
