@@ -127,6 +127,8 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
 | r004 | +80 rows teaching what is *not* an action item (ideas, tentative, declined, FYI, tool names) | 62.5% | 0.76 | 0.841 | 58.8% | **accepted** (new champion) |
 | r005 | +40 finer non-commitment rows (goals, parked topics, "find an owner" asks) | 60% | 0.75 | 0.835 | 51.3% | rejected: checks below the champion's, judges split |
 | r006 | +40 dense multi-person notes; first round scored over 3 sampled answers per item | 60%* | 0.76 | 0.841 | 53.8% | rejected: a tie, below the 55% win-rate bar |
+| r007 | +80 synthetic rows written in the style of the user's own notes ("I'll" = me, `->` and @handle assignments, shorthand) | 65%* | 0.74 | 0.836 | 50.0% | rejected: best checks so far, but a tie with the judges; 3rd rejection in a row, so the loop paused |
+| r008 | resumed; r004's exact data with each real row repeated 3× (`real_repeat=3`, real share 12% → 29%) | 62.5%* | 0.75 | 0.836 | 48.8% | rejected: real-note win rate 50%, not the ≥ 60% predicted |
 
 \* mean over 3 sampled answers per item; earlier rounds scored one answer.
 
@@ -145,6 +147,14 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
   item (temperature > 0) and the check gate allows a drop only within 1.64 × the sampling-noise
   standard error (never less than 2 points). Round 6 passed that gate and was then rejected on
   the judges' win rate, which is the right call for a tie.
+- Rounds 7-8 show the plateau handling. After three rejections the loop paused, and a panel
+  reviewed the evidence before resuming. The engine's "train longer" hint rested on two noisy
+  single loss values, so loss signals now compare window means. The rejected epochs+1 idea was
+  dropped for that reason. Round 8 then tested a new lever, `real_repeat` (1-5 copies of each
+  real or feedback row; the minimum-rows gate counts distinct examples). It changed nothing
+  measurable: 8 wins, 9 losses and 23 ties against r004 (one-sided sign test p = 0.69).
+  `feedback.md` now prints that win/loss/tie breakdown and the win rate by real vs synthetic
+  notes, for reporting only; the accept rule is unchanged.
 - Checked in a real Claude Code session: the plugin loads (3 skills, 2 agents, 4 MCP tools), the
   MCP `ask` tool answers through the champion, and `rate_output` feeds the next round's feedback.
 - Not yet tested on real hardware: Linux, macOS/Apple Silicon and GPUs above 4 GB (their code
