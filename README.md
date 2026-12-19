@@ -148,7 +148,7 @@ The whole loop was run on a Windows 11 desktop with a GTX 1650 4 GB, 16 GB RAM a
 0.40.22, using the demo task in [`plugins/ftm/examples/notes2json`](plugins/ftm/examples/notes2json/spec.yaml)
 (meeting notes → JSON action items). Data: 70 hand-written-style rows standing in for a user's own
 notes plus 245 synthetic rows from `ftm:data-generator` agents, every label re-checked by a
-reviewer agent; 40 rows (28 "real") frozen as the golden exam.
+reviewer agent; 40 rows (28 "real") frozen as the golden exam, extended to 100 in round 13.
 
 | Round | Change | Owner check | Judged quality | Score | Win rate vs champion | Decision |
 |---|---|---|---|---|---|---|
@@ -165,6 +165,7 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
 | r010 | r009's data with 15 hedged offers ("X might do Y if time, optional") no longer labelled as tasks | 67.5%* | 0.78 | 0.857 | 48.8% | rejected: 33 of 40 notes tied; too small a change to show |
 | r011 | r009's exact data and order, trained for 3 epochs instead of 2 | 73.3%* | 0.79 | 0.867 | 55.0% | **accepted** (new champion), exactly on the 55% bar |
 | r012 | the same data and order, trained for 4 epochs | 65.8%* | 0.78 | 0.854 | 43.8% | rejected: worse on owners and with the judges |
+| r013 | no training: the exam grew from 40 to 100 notes (60 new ones, locked separately) | - | - | - | - | gate change; r011 re-checked and kept |
 
 \* mean over 3 sampled answers per item; earlier rounds scored one answer.
 
@@ -216,6 +217,19 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
   11 losses and 23 ties. The loss on rows the model has already seen three times measures
   memorization, not skill. The thresholds written before training ruled out a fifth epoch after a
   loss, so 3 epochs stays the setting for a pool of about 350 rows.
+- Round 13 trained nothing. With 40 exam notes, a change that does nothing passed about one time
+  in six, and the last two acceptances were close calls. There were no real notes to add, so 60
+  new stand-in notes were written the same way as the original "real" ones, by agents that never
+  saw the training data or the exam. Two separate labellers agreed on every owner in all 80
+  drafts. The new notes are locked in their own file (`ftm data extend-golden`), the original 40
+  are byte-for-byte unchanged, and the training pool still holds the same 355 rows. Re-scored on
+  the new notes, r011 beat the untuned model 52 to 1 (7 ties) and beat r009 14 to 7 (39 ties), so
+  its acceptance stands. Its owner rate there is only 54%, and 40% on the terse notes, mostly
+  because it adds tasks nobody committed to. Two more labellers, given only the training data's
+  conventions, matched all 60 answer keys, so the new exam is harder rather than mislabelled.
+  From round 14 every candidate is scored on all 100 notes under the same accept rule, and the
+  engine refuses to compare two models that sat different exams (`ftm eval --champion` re-scores
+  the champion first).
 - In a real Claude Code session the plugin loads (3 skills, 2 agents, 4 MCP tools), the MCP `ask`
   tool answers through the champion, and `rate_output` feeds the next round's feedback.
 - Linux, macOS/Apple Silicon, GPUs above 4 GB and Claude Desktop integration have not been tested

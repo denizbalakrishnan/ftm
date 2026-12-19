@@ -212,6 +212,8 @@ def judge_instruction(spec: Any, pairwise: bool, packet: str | None = None) -> s
     lines.append("Reply with ONLY a JSON array, one object per item, every item id exactly once, no prose:")
     lines.append(f"[{shape}, ...]")
     lines.append("Keep evidence under 200 characters and paraphrase; do not copy the input.")
+    lines.append("Copy each item's id exactly from its own line; ids need not be consecutive. Read every line "
+                 "to the end (some are long) and answer every item.")
     return "\n".join(lines)
 
 
