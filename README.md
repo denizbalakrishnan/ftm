@@ -162,6 +162,7 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
 | r007 | +80 synthetic rows written in the style of the user's own notes ("I'll" = me, `->` and @handle assignments, shorthand) | 65%* | 0.74 | 0.836 | 50.0% | rejected: best checks so far, but a tie with the judges; 3rd rejection in a row, so the loop paused |
 | r008 | resumed; r004's exact data with each real row repeated 3× (`real_repeat=3`, real share 12% → 29%) | 62.5%* | 0.75 | 0.836 | 48.8% | rejected: real-note win rate 50%, not the ≥ 60% predicted |
 | r009 | r004's data with one label rule fixed: the 38 `owner: null` items dropped from 33 synthetic rows (the user's real notes never list an unowned line as a task) | 69.2%* | 0.78 | 0.858 | 56.3% | **accepted** (new champion) |
+| r010 | r009's data with 15 hedged offers ("X might do Y if time, optional") no longer labelled as tasks | 67.5%* | 0.78 | 0.857 | 48.8% | rejected: 33 of 40 notes tied; too small a change to show |
 
 \* mean over 3 sampled answers per item; earlier rounds scored one answer.
 
@@ -197,7 +198,9 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
   rate 69% (r004: 62.5%; on real notes 69% vs 57%), 5 over-extraction failures (r008: 7) and 4
   missed-entry failures (limit 6). The gain is modest (sign test p = 0.15). It came from fixing
   labels that contradicted the user's notes; rounds 5-7 added synthetic rows, and none of them
-  beat the champion.
+  beat the champion. Round 10 applied the same method to a smaller conflict (15 of 870 labels).
+  The judges tied 33 of 40 notes, and it was rejected. A reboot killed its first training run at
+  step 42 of 46; the engine marked the job stale and the round was retrained from the start.
 - In a real Claude Code session the plugin loads (3 skills, 2 agents, 4 MCP tools), the MCP `ask`
   tool answers through the champion, and `rate_output` feeds the next round's feedback.
 - Linux, macOS/Apple Silicon, GPUs above 4 GB and Claude Desktop integration have not been tested
