@@ -164,10 +164,11 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
 | r009 | r004's data with one label rule fixed: the 38 `owner: null` items dropped from 33 synthetic rows (the user's real notes never list an unowned line as a task) | 69.2%* | 0.78 | 0.858 | 56.3% | **accepted** (new champion) |
 | r010 | r009's data with 15 hedged offers ("X might do Y if time, optional") no longer labelled as tasks | 67.5%* | 0.78 | 0.857 | 48.8% | rejected: 33 of 40 notes tied; too small a change to show |
 | r011 | r009's exact data and order, trained for 3 epochs instead of 2 | 73.3%* | 0.79 | 0.867 | 55.0% | **accepted** (new champion), exactly on the 55% bar |
+| r012 | the same data and order, trained for 4 epochs | 65.8%* | 0.78 | 0.854 | 43.8% | rejected: worse on owners and with the judges |
 
 \* mean over 3 sampled answers per item; earlier rounds scored one answer.
 
-- Training used QLoRA r16, seq 768 (fitted to the longest row) and batch 1 × 16: 44-86 min per
+- Training used QLoRA r16, seq 768 (fitted to the longest row) and batch 1 × 16: 44-114 min per
   round at 73-80 s/step, with a peak of 2.6 of 4 GB VRAM. The same GPU also drives a 3440×1440
   desktop, so only 2.6-3.1 GB was free; from round 3 on, the engine sized each run from the peak
   memory measured earlier and trained at full speed. Export is Q8_0, fully on GPU, at about 70-86
@@ -210,6 +211,11 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
   judges gave 11 wins, 7 losses and 22 ties (sign test p = 0.24), which is exactly the 55% bar.
   Over-extraction failures stayed at 5, the limit set before training. More training helped, but
   by a margin that 40 golden notes can barely show.
+- Round 12 tried a fourth epoch on the same rows (92 steps, 114 min). Training loss kept falling
+  (epoch mean 0.049, down from 0.084), but owner checks dropped to 66% and the judges gave 6 wins,
+  11 losses and 23 ties. The loss on rows the model has already seen three times measures
+  memorization, not skill. The thresholds written before training ruled out a fifth epoch after a
+  loss, so 3 epochs stays the setting for a pool of about 350 rows.
 - In a real Claude Code session the plugin loads (3 skills, 2 agents, 4 MCP tools), the MCP `ask`
   tool answers through the champion, and `rate_output` feeds the next round's feedback.
 - Linux, macOS/Apple Silicon, GPUs above 4 GB and Claude Desktop integration have not been tested
