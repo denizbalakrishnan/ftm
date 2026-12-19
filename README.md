@@ -129,6 +129,7 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
 | r006 | +40 dense multi-person notes; first round scored over 3 sampled answers per item | 60%* | 0.76 | 0.841 | 53.8% | rejected: a tie, below the 55% win-rate bar |
 | r007 | +80 synthetic rows written in the style of the user's own notes ("I'll" = me, `->` and @handle assignments, shorthand) | 65%* | 0.74 | 0.836 | 50.0% | rejected: best checks so far, but a tie with the judges; 3rd rejection in a row, so the loop paused |
 | r008 | resumed; r004's exact data with each real row repeated 3× (`real_repeat=3`, real share 12% → 29%) | 62.5%* | 0.75 | 0.836 | 48.8% | rejected: real-note win rate 50%, not the ≥ 60% predicted |
+| r009 | r004's data with one label rule fixed: the 38 `owner: null` items dropped from 33 synthetic rows (the user's real notes never list an unowned line as a task) | 69.2%* | 0.78 | 0.858 | 56.3% | **accepted** (new champion) |
 
 \* mean over 3 sampled answers per item; earlier rounds scored one answer.
 
@@ -155,6 +156,15 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
   measurable: 8 wins, 9 losses and 23 ties against r004 (one-sided sign test p = 0.69).
   `feedback.md` now prints that win/loss/tie breakdown and the win rate by real vs synthetic
   notes, for reporting only; the accept rule is unchanged.
+- Round 9 broke the plateau with a single-variable test. A four-lens panel and a critic checked
+  the pool's labels against the user's real notes. The real notes had 0 ownerless items out of 98.
+  The synthetic rows had 38. Those items were removed and nothing else changed: the relabelled
+  rows keep their ids and note text, and the training rows were in r004's exact order, so
+  training saw the same batches. The thresholds were written down before training, and all four
+  passed: win rate 56.3% (10/5/25), owners pass rate 69% (r004: 62.5%; real notes 69% vs 57%),
+  over-extraction failures 5 (r008: 7), missed-entry failures 4 (limit 6). The gain is modest
+  (sign test p = 0.15), and it came from fixing labels that contradicted the user, not from
+  adding more synthetic data.
 - Checked in a real Claude Code session: the plugin loads (3 skills, 2 agents, 4 MCP tools), the
   MCP `ask` tool answers through the champion, and `rate_output` feeds the next round's feedback.
 - Not yet tested on real hardware: Linux, macOS/Apple Silicon and GPUs above 4 GB (their code
