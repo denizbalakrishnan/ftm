@@ -1,14 +1,14 @@
-# ftm - fine-tune me
+# ftm: fine-tune me
 
-**ftm turns Claude into a fine-tuning lab for a small model that is yours.** Claude interviews
-you about one task, builds a dataset from your real examples plus synthetic ones, fine-tunes
+ftm has Claude fine-tune a small model of your own for one task. Claude interviews you about the
+task, builds a dataset from your real examples plus synthetic ones, fine-tunes
 [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) on your own GPU, measures every version on a
 frozen exam with blind judges and your spot-checks, and keeps improving it round after round.
-The result runs locally in [Ollama](https://ollama.com) and is available to Claude as an MCP tool.
+The result runs locally in [Ollama](https://ollama.com), and Claude can call it as an MCP tool.
 
 It is a [Claude Code](https://code.claude.com) plugin: three skills (`/ftm:start`,
 `/ftm:improve`, `/ftm:status`), two agents (`ftm:judge`, `ftm:data-generator`), an MCP server, and
-a Python engine that does the heavy lifting.
+a Python engine that trains, exports and evaluates the models.
 
 ## Contents
 - [Requirements](#requirements)
@@ -26,17 +26,17 @@ a Python engine that does the heavy lifting.
 
 ## Requirements
 
-- **Claude Code** 2.1.328 or newer.
-- **[uv](https://docs.astral.sh/uv/)** on `PATH` (runs the engine and the MCP server).
-- **[Ollama](https://ollama.com/download)** installed and running on the same machine (exporting a
+- Claude Code 2.1.328 or newer.
+- [uv](https://docs.astral.sh/uv/) on `PATH` (it runs the engine and the MCP server).
+- [Ollama](https://ollama.com/download) installed and running on the same machine. Exporting a
   model needs the local `ollama` command; a Docker or remote Ollama server can only serve models
-  that already exist).
-- **git** (fetches the GGUF converter from llama.cpp).
-- **A GPU**: NVIDIA Turing or newer (GTX 16xx / RTX 20xx+) with ≥ 3 GB free VRAM for the first run
-  (later rounds train on what earlier runs measured, so a 4 GB card that also draws the desktop
-  works) and driver 580+, or an Apple Silicon Mac with ≥ 16 GB memory. Intel Macs are not supported. See
-  [Hardware support](#hardware-support).
-- **~20 GB free disk** for the first round (see [Disk budget](#disk-budget)).
+  that already exist.
+- git, to fetch the GGUF converter from llama.cpp.
+- A GPU: NVIDIA Turing or newer (GTX 16xx / RTX 20xx+) with driver 580+ and ≥ 3 GB free VRAM for
+  the first run, or an Apple Silicon Mac with ≥ 16 GB memory. Later rounds are sized from what
+  earlier runs measured, so a 4 GB card that also drives the desktop works. Intel Macs are not
+  supported. See [Hardware support](#hardware-support).
+- About 20 GB free disk for the first round (see [Disk budget](#disk-budget)).
 - Windows 10/11, Linux, or macOS.
 
 You do not need to install Python, PyTorch or CUDA yourself: `ftm setup` builds a dedicated
@@ -98,21 +98,27 @@ flowchart TD
 ```
 
 Each round changes exactly one thing and states a falsifiable hypothesis. A candidate replaces
-the champion only if it keeps the deterministic check pass rate (within 2 points), wins at least
-55% of blind pairwise comparisons, stays above your speed target, and you did not veto it.
-Three rejections in a row pause the loop and Claude asks you how to proceed; so do three failures
-in a row of the same job (for example repeated out-of-memory), and low disk.
+the champion only if all of these hold:
+- its deterministic check pass rate is no further below the champion's than sampling noise
+  (1.64 standard errors, and at least 2 points);
+- it wins at least 55% of blind pairwise comparisons;
+- it stays above your speed target;
+- you did not veto it.
 
-Rules that keep the numbers honest: the golden set, rubric and checks never change mid-loop;
-nothing similar to a golden item is ever trained on; judges never know which output is new;
-every round is compared against the champion, not the previous attempt.
+The loop pauses and Claude asks you how to proceed after three rejections in a row, after the
+same job fails three times in a row (for example repeated out-of-memory), or when disk runs low.
+
+The golden set, rubric and checks never change mid-loop, and nothing similar to a golden item is
+trained on. Judges never know which output is new, and every round is compared with the
+champion rather than with the previous attempt, so rounds stay comparable.
 
 Everything lives on disk under your ftm home (`project.json`, `rounds/rNNN/`, `ledger.jsonl`), so
-you can close Claude Code at any time - even during training - and resume with `/ftm:improve`.
+you can close Claude Code at any time, even during training, and resume with `/ftm:improve`. A
+job killed by a reboot shows as stale; `ftm next` says so and the round can be retrained.
 
 ## Tested end to end
 
-The whole loop was run on a Windows 11 desktop with a **GTX 1650 4 GB**, 16 GB RAM and Ollama
+The whole loop was run on a Windows 11 desktop with a GTX 1650 4 GB, 16 GB RAM and Ollama
 0.40.22, using the demo task in [`plugins/ftm/examples/notes2json`](plugins/ftm/examples/notes2json/spec.yaml)
 (meeting notes → JSON action items). Data: 70 hand-written-style rows standing in for a user's own
 notes plus 245 synthetic rows from `ftm:data-generator` agents, every label re-checked by a
@@ -133,56 +139,58 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
 
 \* mean over 3 sampled answers per item; earlier rounds scored one answer.
 
-- Training: QLoRA r16, seq 768 (fitted to the longest row), batch 1 × 16; 44-67 min per round at
-  73-80 s/step, peak 2.6 / 4 GB VRAM. The same GPU also drives a 3440×1440 desktop, so only
-  2.6-3.1 GB was free; rounds 3-4 trained there at full speed on the need measured by earlier runs. Export: Q8_0, fully on GPU, ~70-86 tokens/s in Ollama.
-- Round 2 shows the guard rails: the judges slightly preferred it, but it regressed on a
-  deterministic check, so the champion stayed and the candidate's Ollama model was removed.
-- Rounds 3-4 show the loop correcting itself: halving the learning rate lost to the champion on
-  every measure; the failure analysis then showed most owner-check failures were *extra*
-  items (ideas and tentative remarks turned into tasks), the next data round targeted exactly
-  that, and the judges preferred the result head to head. `feedback.md` now reports that
-  failure shape by itself.
-- Rounds 5-6 exposed measurement noise: re-scoring the r004 champion under five sampling seeds
-  gave 25-28 of 40 owner passes, so a 1-item drop could be luck. Eval now samples 3 answers per
-  item (temperature > 0) and the check gate allows a drop only within 1.64 × the sampling-noise
-  standard error (never less than 2 points). Round 6 passed that gate and was then rejected on
-  the judges' win rate, which is the right call for a tie.
-- Rounds 7-8 show the plateau handling. After three rejections the loop paused, and a panel
-  reviewed the evidence before resuming. The engine's "train longer" hint rested on two noisy
-  single loss values, so loss signals now compare window means. The rejected epochs+1 idea was
-  dropped for that reason. Round 8 then tested a new lever, `real_repeat` (1-5 copies of each
-  real or feedback row; the minimum-rows gate counts distinct examples). It changed nothing
-  measurable: 8 wins, 9 losses and 23 ties against r004 (one-sided sign test p = 0.69).
-  `feedback.md` now prints that win/loss/tie breakdown and the win rate by real vs synthetic
-  notes, for reporting only; the accept rule is unchanged.
-- Round 9 broke the plateau with a single-variable test. A four-lens panel and a critic checked
-  the pool's labels against the user's real notes. The real notes had 0 ownerless items out of 98.
-  The synthetic rows had 38. Those items were removed and nothing else changed: the relabelled
-  rows keep their ids and note text, and the training rows were in r004's exact order, so
-  training saw the same batches. The thresholds were written down before training, and all four
-  passed: win rate 56.3% (10/5/25), owners pass rate 69% (r004: 62.5%; real notes 69% vs 57%),
-  over-extraction failures 5 (r008: 7), missed-entry failures 4 (limit 6). The gain is modest
-  (sign test p = 0.15), and it came from fixing labels that contradicted the user, not from
-  adding more synthetic data.
-- Checked in a real Claude Code session: the plugin loads (3 skills, 2 agents, 4 MCP tools), the
-  MCP `ask` tool answers through the champion, and `rate_output` feeds the next round's feedback.
-- Not yet tested on real hardware: Linux, macOS/Apple Silicon and GPUs above 4 GB (their code
-  paths are unit-tested only), and Claude Desktop integration.
+- Training used QLoRA r16, seq 768 (fitted to the longest row) and batch 1 × 16: 44-71 min per
+  round at 73-80 s/step, with a peak of 2.6 of 4 GB VRAM. The same GPU also drives a 3440×1440
+  desktop, so only 2.6-3.1 GB was free; from round 3 on, the engine sized each run from the peak
+  memory measured earlier and trained at full speed. Export is Q8_0, fully on GPU, at about 70-86
+  tokens/s in Ollama.
+- In round 2 the judges slightly preferred the candidate, but it regressed on a deterministic
+  check, so the champion stayed and the candidate's Ollama model was removed.
+- Round 3 halved the learning rate and lost to the champion on every measure. The failure
+  analysis showed that most owner-check failures were extra items: ideas and tentative remarks
+  turned into tasks. Round 4 added data for that case, and the judges preferred it head to head.
+  `feedback.md` now reports this failure shape on its own.
+- Re-scoring the r004 champion under five sampling seeds gave 25-28 of 40 owner passes, so the
+  one-item drops in rounds 5-6 could have been luck. Eval now samples 3 answers per item
+  (temperature > 0), and the check gate allows a drop only within 1.64 × the sampling-noise
+  standard error (at least 2 points). Round 6 passed that gate and was rejected on the judges'
+  win rate.
+- Round 7 was the third rejection in a row, so the loop paused, and a panel of agents reviewed
+  the evidence before it resumed. The engine had suggested training longer based on two noisy
+  single loss values; loss signals now compare window means, and the extra epoch was not tried.
+  Round 8 tested a new lever, `real_repeat` (1-5 copies of each real or feedback row; the
+  minimum-rows gate counts distinct examples). It made no measurable difference: 8 wins, 9 losses
+  and 23 ties against r004 (one-sided sign test p = 0.69). `feedback.md` now prints the
+  win/loss/tie breakdown and the win rate on real vs synthetic notes, for reporting only; the
+  accept rule is unchanged.
+- Four analyst agents and a critic then compared the pool's labels with the user's real notes.
+  None of the 98 real items had a null owner, but the synthetic rows had 38. Round 9 removed those
+  38 items and changed nothing else: the relabelled rows kept their ids and note text, and the
+  training rows stayed in r004's order, so training saw the same batches. All four thresholds
+  written down before training passed: win rate 56.3% (10 wins, 5 losses, 25 ties), owners pass
+  rate 69% (r004: 62.5%; on real notes 69% vs 57%), 5 over-extraction failures (r008: 7) and 4
+  missed-entry failures (limit 6). The gain is modest (sign test p = 0.15). It came from fixing
+  labels that contradicted the user's notes; rounds 5-7 added synthetic rows, and none of them
+  beat the champion.
+- In a real Claude Code session the plugin loads (3 skills, 2 agents, 4 MCP tools), the MCP `ask`
+  tool answers through the champion, and `rate_output` feeds the next round's feedback.
+- Linux, macOS/Apple Silicon, GPUs above 4 GB and Claude Desktop integration have not been tested
+  on real hardware yet; their code paths are covered by unit tests only.
 
 ## Why Qwen3-1.7B
 
-- **Fits the hardware people have.** In 4-bit QLoRA, a 1.7B model trains on a 4 GB laptop GPU
-  with 1024-token examples; bigger models leave no room for useful sequence lengths there.
-- **Strong for its size** at instruction following, structured output (JSON) and multilingual
-  text, which covers most personal "do this one task well" use cases.
-- **Apache-2.0 and ungated**: no license gate to accept, no usage restrictions on your fine-tune.
-- **First-class llama.cpp/Ollama support**, so the exported GGUF runs fast on CPU or GPU.
-- **Non-thinking mode**: ftm trains and serves it with an empty think block, so answers are
+- In 4-bit QLoRA, a 1.7B model trains on a 4 GB laptop GPU with 1024-token examples. Bigger
+  models leave no room for useful sequence lengths there.
+- For its size it follows instructions well and handles structured output (JSON) and multilingual
+  text, which covers most personal "do this one task well" uses.
+- It is Apache-2.0 and ungated: there is no license gate to accept and no usage restriction on
+  your fine-tune.
+- llama.cpp and Ollama support it directly, so the exported GGUF runs fast on CPU or GPU.
+- ftm trains and serves it in non-thinking mode (an empty think block), so answers come back
   direct and fast.
 
-The base model is pinned to one revision so every round is reproducible. A fixed base also lets
-ftm ship a tested, pinned training stack instead of guessing per model.
+The base model is pinned to one revision so every round is reproducible, and so ftm can ship one
+tested training stack for it.
 
 ## Hardware support
 
@@ -221,12 +229,12 @@ is running.
 
 ## Using your model
 
-- **In Claude Code**: the plugin's MCP server exposes `ask`, `list_models`, `model_info` and
-  `rate_output`. Just say "ask my notes2json model to ...". Ratings and corrections you give via
+- In Claude Code, the plugin's MCP server exposes `ask`, `list_models`, `model_info` and
+  `rate_output`. Say "ask my notes2json model to ...". Ratings and corrections you give through
   `rate_output` become training data for the next round.
-- **In a terminal**: `ollama run ftm-<name>` (the `latest` tag is always the champion), or any
+- In a terminal, run `ollama run ftm-<name>` (the `latest` tag is always the champion), or use any
   app that talks to the Ollama API.
-- **In Claude Desktop**: `/ftm:status` shows the exact `claude_desktop_config.json` entry for your
+- In Claude Desktop, `/ftm:status` shows the exact `claude_desktop_config.json` entry for your
   machine and, with your OK, adds it. Config file locations:
   - Windows: `%APPDATA%\Claude\claude_desktop_config.json` (Microsoft Store install:
     `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude_desktop_config.json`)
@@ -287,6 +295,6 @@ spec, data, rounds, ledger and usage logs.
 
 ## License
 
-MIT - see [LICENSE](LICENSE). Qwen3-1.7B is Apache-2.0 (Alibaba Cloud / Qwen team).
+MIT (see [LICENSE](LICENSE)). Qwen3-1.7B is Apache-2.0 (Alibaba Cloud / Qwen team).
 See [docs/DESIGN.md](docs/DESIGN.md) for design decisions and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 for formats and contracts.
