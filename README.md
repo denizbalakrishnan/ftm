@@ -125,9 +125,13 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
 | r002 | +60 targeted rows on owner attribution | 60% | 0.70 | 0.810 | 57.5% | rejected: checks fell below the champion's |
 | r003 | learning rate halved (2e-4 → 1e-4), champion's data | 50% | 0.63 | 0.767 | 32.5% | rejected: under-trained, over-extracted |
 | r004 | +80 rows teaching what is *not* an action item (ideas, tentative, declined, FYI, tool names) | 62.5% | 0.76 | 0.841 | 58.8% | **accepted** (new champion) |
+| r005 | +40 finer non-commitment rows (goals, parked topics, "find an owner" asks) | 60% | 0.75 | 0.835 | 51.3% | rejected: checks below the champion's, judges split |
+| r006 | +40 dense multi-person notes; first round scored over 3 sampled answers per item | 60%* | 0.76 | 0.841 | 53.8% | rejected: a tie, below the 55% win-rate bar |
 
-- Training: QLoRA r16, seq 768 (fitted to the longest row), batch 1 × 16; 44-57 min per round at
-  ~73 s/step, peak 2.6 / 4 GB VRAM. The same GPU also drives a 3440×1440 desktop, so only
+\* mean over 3 sampled answers per item; earlier rounds scored one answer.
+
+- Training: QLoRA r16, seq 768 (fitted to the longest row), batch 1 × 16; 44-67 min per round at
+  73-80 s/step, peak 2.6 / 4 GB VRAM. The same GPU also drives a 3440×1440 desktop, so only
   2.6-3.1 GB was free; rounds 3-4 trained there at full speed on the need measured by earlier runs. Export: Q8_0, fully on GPU, ~70-86 tokens/s in Ollama.
 - Round 2 shows the guard rails: the judges slightly preferred it, but it regressed on a
   deterministic check, so the champion stayed and the candidate's Ollama model was removed.
@@ -136,6 +140,11 @@ reviewer agent; 40 rows (28 "real") frozen as the golden exam.
   items (ideas and tentative remarks turned into tasks), the next data round targeted exactly
   that, and the judges preferred the result head to head. `feedback.md` now reports that
   failure shape by itself.
+- Rounds 5-6 exposed measurement noise: re-scoring the r004 champion under five sampling seeds
+  gave 25-28 of 40 owner passes, so a 1-item drop could be luck. Eval now samples 3 answers per
+  item (temperature > 0) and the check gate allows a drop only within 1.64 × the sampling-noise
+  standard error (never less than 2 points). Round 6 passed that gate and was then rejected on
+  the judges' win rate, which is the right call for a tie.
 - Checked in a real Claude Code session: the plugin loads (3 skills, 2 agents, 4 MCP tools), the
   MCP `ask` tool answers through the champion, and `rate_output` feeds the next round's feedback.
 - Not yet tested on real hardware: Linux, macOS/Apple Silicon and GPUs above 4 GB (their code
