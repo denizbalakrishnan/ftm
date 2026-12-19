@@ -795,8 +795,15 @@ def _assemble_pool(pp: ProjectPaths, spec: Spec | None, golden: list[dict[str, A
 
 
 def build_round_data(pp: ProjectPaths, spec: Spec, round: int,
-                     approx_tokens_fn: Callable[[str], int] | None = None) -> dict[str, Any]:
-    """Write `rounds/rNNN/train.jsonl` + `data_manifest.json` from every non-golden row."""
+                     approx_tokens_fn: Callable[[str], int] | None = None,
+                     real_repeat: int = 1) -> dict[str, Any]:
+    """Write `rounds/rNNN/train.jsonl` + `data_manifest.json` from every non-golden row.
+
+    `real_repeat` (TrainConfig override, 1..5) writes each kept real and feedback row (the user's own
+    labels) that many times (copies get ids `<id>#rep2`, ...). It runs after golden, near-golden,
+    dedupe and quarantine filtering, so it only upweights the user's labels against synthetic ones; it
+    never brings back a dropped row. `unique_rows` (not `rows`) is the number of distinct examples.
+    """
     if not isinstance(round, int) or round < 1:
         raise FtmError("BAD_ROUND", f"Training data is built for rounds >= 1, got {round!r}",
                        hint="Round 0 is the untuned baseline (`ftm baseline`); build data for round 1+.")
@@ -818,6 +825,13 @@ def build_round_data(pp: ProjectPaths, spec: Spec, round: int,
             msgs.insert(0, {"role": "system", "content": system})
             injected += 1
         rows.append({"id": r["id"], "messages": msgs, "source": r["source"], "meta": r.get("meta", {})})
+    unique_rows = len(rows)
+    repeat = max(1, min(5, int(real_repeat or 1)))
+    if repeat > 1:
+        # the user's own labels: their real rows and their usage corrections (which replace a real
+        # row with the same input at dedupe, so they must weigh at least as much)
+        own = [r for r in rows if r["source"] in ("real", "feedback")]
+        rows += [{**r, "id": f"{r['id']}#rep{k}"} for k in range(2, repeat + 1) for r in own]
 
     rdir = pp.round_dir(round)
     train_path = rdir / "train.jsonl"
@@ -826,11 +840,12 @@ def build_round_data(pp: ProjectPaths, spec: Spec, round: int,
     count_tokens = approx_tokens_fn or approx_tokens
     lengths = [int(count_tokens(render_prompt(r["messages"], add_generation_prompt=False))) for r in rows]
     by_source = dict(Counter(r["source"] for r in rows))
-    by_file = dict(Counter(r["_file"] for r in kept))
+    file_of = {r["id"]: r["_file"] for r in kept}
+    by_file = dict(Counter(file_of[r["id"].split("#rep")[0]] for r in rows))  # copies count, like `rows`
     dropped_counts = dict(Counter(d["reason"].split(":")[0] for d in dropped))
     warnings: list[str] = []
-    if len(rows) < defaults.MIN_TRAIN_ROWS:
-        warnings.append(f"Only {len(rows)} training rows (< {defaults.MIN_TRAIN_ROWS}); results will be weak. "
+    if unique_rows < defaults.MIN_TRAIN_ROWS:  # copies add weight, not examples
+        warnings.append(f"Only {unique_rows} training rows (< {defaults.MIN_TRAIN_ROWS}); results will be weak. "
                         "Generate more targeted data before training.")
     if not by_source.get("real"):
         warnings.append("No real rows in the training data; quality depends entirely on synthetic data.")
@@ -841,6 +856,9 @@ def build_round_data(pp: ProjectPaths, spec: Spec, round: int,
         "round": round,
         "created": now_iso(),
         "rows": len(rows),
+        "unique_rows": unique_rows,
+        "real_repeat": repeat,
+        "real_share": builtins.round(by_source.get("real", 0) / len(rows), 3),
         "counts_by_source": by_source,
         "counts_by_file": by_file,
         "system_prompt_injected": injected,

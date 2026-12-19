@@ -378,6 +378,43 @@ def test_build_round_data(pp, tmp_path):
     assert any(f"< {defaults.MIN_TRAIN_ROWS}" in w for w in m["warnings"])
 
 
+def test_build_real_repeat_upweights_only_kept_real_rows(pp, tmp_path):
+    seed_data(pp, tmp_path, fb=0)
+    freeze_golden(pp, None)
+    golden_ids = set(read_json(pp.golden_lock)["ids"])
+    base = build_round_data(pp, text_spec(), 1)
+    assert base["real_repeat"] == 1 and base["unique_rows"] == base["rows"]
+    m = build_round_data(pp, text_spec(), 2, real_repeat=3)
+    train = read_jsonl(pp.round_dir(2) / "train.jsonl")
+    real = [r for r in train if r["source"] == "real"]
+    orig = [r for r in real if "#rep" not in r["id"]]
+    assert len(real) == 3 * len(orig) == 3 * base["counts_by_source"]["real"]
+    assert m["counts_by_source"]["synthetic"] == base["counts_by_source"]["synthetic"]
+    assert {r["id"] for r in real} == {r["id"] + s for r in orig for s in ("", "#rep2", "#rep3")}
+    # copies are exact (same messages) and never resurrect a golden row
+    by_id = {r["id"]: r for r in train}
+    assert all(by_id[r["id"] + "#rep3"]["messages"] == r["messages"] for r in orig)
+    assert not {r["id"].split("#")[0] for r in train} & golden_ids
+    assert m["unique_rows"] == base["rows"] and m["rows"] == base["rows"] + 2 * len(orig)
+    assert m["real_repeat"] == 3 and m["real_share"] == round(len(real) / len(train), 3)
+    assert build_round_data(pp, text_spec(), 3, real_repeat=99)["real_repeat"] == 5  # clamped
+
+
+def test_build_real_repeat_weighs_feedback_and_never_counts_copies_as_examples(pp, tmp_path):
+    seed_data(pp, tmp_path)  # 30 real, 40 synthetic, 5 feedback; golden takes 28 real + 12 synthetic
+    freeze_golden(pp, None)
+    base = build_round_data(pp, text_spec(), 1)
+    m = build_round_data(pp, text_spec(), 2, real_repeat=5)
+    src, b = m["counts_by_source"], base["counts_by_source"]
+    assert src["feedback"] == 5 * b["feedback"] and src["real"] == 5 * b["real"]
+    assert src["synthetic"] == b["synthetic"]
+    # per-file counts add up to the rows written, copies included
+    assert sum(m["counts_by_file"].values()) == m["rows"] > m["unique_rows"] == base["rows"]
+    # copies push `rows` past the minimum, but the pool is still too small: warn on distinct examples
+    assert m["rows"] >= defaults.MIN_TRAIN_ROWS > m["unique_rows"]
+    assert any(f"Only {m['unique_rows']} training rows" in w for w in m["warnings"])
+
+
 def test_build_dedupes_with_feedback_priority_and_tokenizer_fn(pp, tmp_path):
     seed_data(pp, tmp_path, fb=0)
     freeze_golden(pp, None)

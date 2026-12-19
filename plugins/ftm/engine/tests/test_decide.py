@@ -377,9 +377,15 @@ def test_suggest_rule_priority():
 
 
 def test_suggest_training_dynamics():
-    overfit = {**TEL, "final_loss": 0.05}
+    overfit = {**TEL, "final_loss": 0.05, "loss_curve": [[i, 0.05] for i in range(20)]}
     s = _s({**M, "score": 0.5}, champ={"score": 0.7}, tel=overfit)
     assert s["change"] == "epochs-1" and s["changes"] == {"epochs": 1}
+    # a low LAST step on a curve that sits high is batch noise, not overfitting
+    noisy_end = {**TEL, "final_loss": 0.05, "loss_curve": [[i, 1.0] for i in range(19)] + [[19, 0.05]]}
+    assert _s({**M, "score": 0.5}, champ={"score": 0.7}, tel=noisy_end)["change"] != "epochs-1"
+    # no curve -> fall back to the reported final loss
+    assert _s({**M, "score": 0.5}, champ={"score": 0.7},
+              tel={**overfit, "loss_curve": []})["change"] == "epochs-1"
     rising = {**TEL, "loss_curve": [[i, 1.0 - 0.04 * i] for i in range(15)] + [[15 + i, 1.0] for i in range(5)]}
     s = _s(tel=rising)
     assert s["change"] == "lr*0.5" and s["changes"] == {"learning_rate": 1e-4}
@@ -389,6 +395,20 @@ def test_suggest_training_dynamics():
     # same change already tried and rejected -> next rule
     s = _s(tel=falling, hist=[{"round": 1, "changes": {"epochs": 3}, "accepted": False}])
     assert s["change"] != "epochs+1"
+    # round 7 of the demo: per-step loss flat around 0.12 with +-30% batch noise and a last step at
+    # 0.069; quarter means 0.125 -> 0.121 (3%), so it is converged, not undertrained
+    r007 = [0.165, 0.13, 0.105, 0.117, 0.124, 0.099, 0.122, 0.117, 0.09, 0.139, 0.128, 0.157, 0.132, 0.069]
+    flat = {**TEL, "loss_curve": [[i, v] for i, v in enumerate(r007 * 4)]}
+    sig = D._loss_signals(flat["loss_curve"])
+    assert not sig["underfit"] and not sig["unstable"] and abs(sig["tail_drop"]) < 0.10
+    assert _s(tel=flat)["change"] != "epochs+1"
+    # a spike mid-run that settles on a higher plateau is unstable even with a flat last half: the loss
+    # held 0.3 for a stretch (steps 6-15), then jumped to a noisy 0.6 and stayed there
+    plateau = ([1.0 - 0.12 * i for i in range(6)] + [0.3] * 10
+               + [0.6 + (0.09 if i % 2 else -0.09) for i in range(24)])
+    sig = D._loss_signals([[i, v] for i, v in enumerate(plateau)])
+    assert sig["unstable"] and not sig["underfit"]
+    assert _s(tel={**TEL, "loss_curve": [[i, v] for i, v in enumerate(plateau)]})["change"] == "lr*0.5"
 
 
 def test_suggest_rubric_and_rank_up():

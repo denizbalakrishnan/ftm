@@ -215,6 +215,16 @@ def test_config_is_json_serialisable_with_contract_fields():
     assert TrainConfig(**d) == cfg
 
 
+def test_real_repeat_override_is_validated_and_recorded():
+    assert validate_overrides({"real_repeat": 3}) == {"real_repeat": 3}
+    for bad in (0, 6, 1.5):
+        with pytest.raises(FtmError) as e:
+            validate_overrides({"real_repeat": bad})
+        assert e.value.code == "BAD_OVERRIDE"
+    assert resolve_train_config(cuda(3.5), [], {}).real_repeat == 1
+    assert resolve_train_config(cuda(3.5), [], {"real_repeat": 3}).to_dict()["real_repeat"] == 3
+
+
 def test_mps_rejects_half_precision_overrides():
     for p in ("fp16", "bf16"):
         with pytest.raises(FtmError) as e:

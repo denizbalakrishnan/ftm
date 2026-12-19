@@ -260,8 +260,12 @@ def cmd_data(args) -> Envelope:
         r = _round_arg(args, project)
         _check_round(project, r)
         project.require("round_planned", "data_built", action="build round data")
-        man = D.build_round_data(pp, spec, r)
-        n = man.get("rows", man.get("count", 0))
+        # real_repeat is a TrainConfig override applied at data-build time: champion's carried
+        # overrides < this round's plan changes (same order as train.merge_overrides)
+        plan = read_json(pp.round_dir(r) / "plan.json", default={}) or {}
+        merged = {**(project.overrides or {}), **(plan.get("changes") or {})}
+        man = D.build_round_data(pp, spec, r, real_repeat=int(merged.get("real_repeat") or 1))
+        n = man.get("unique_rows", man.get("rows", man.get("count", 0)))  # repeated copies are not examples
         if n < defaults.MIN_TRAIN_ROWS:
             return Envelope(status="needs_action", summary=f"Only {n} training rows; need at least "
                             f"{defaults.MIN_TRAIN_ROWS}.", data=man,

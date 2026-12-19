@@ -23,6 +23,7 @@ a type with exactly one check of it, or a legacy `type:name` key.
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -152,6 +153,18 @@ def item_scores(outputs: list[dict[str, Any]], judgments: dict[str, dict[str, An
 # ---- aggregate ------------------------------------------------------------------------------
 
 
+def sign_test_p(wins: int, losses: int) -> float | None:
+    """One-sided sign test: P(at least `wins` of the decisive verdicts) if both models were equal.
+
+    Ties carry no information about which model is better, so only wins + losses count. None
+    when no verdict was decisive.
+    """
+    n = wins + losses
+    if n <= 0:
+        return None
+    return round(sum(math.comb(n, k) for k in range(wins, n + 1)) / 2 ** n, 4)
+
+
 def _pass_value(i: dict[str, Any]) -> float | None:
     """An item row's check pass as a number (its pass fraction when sampled more than once)."""
     if i.get("check_pass_frac") is not None:
@@ -194,6 +207,13 @@ def aggregate(items: list[dict[str, Any]], judgments: dict[str, dict[str, Any]],
     ties = sum(1 for p in pairwise if p == "tie")
     out["win_rate"] = round((wins + 0.5 * ties) / len(pairwise), 4) if pairwise else None
     out["n_pairwise"] = len(pairwise)
+    # Reporting only (the accept rule is unchanged): how many verdicts were decisive, how surprising
+    # the wins are if both models were equal, and where (real vs synthetic items) they came from.
+    losses = sum(1 for p in pairwise if p == "champion")
+    out["pairwise"] = {"wins": wins, "losses": losses, "ties": ties, "sign_test_p": sign_test_p(wins, losses)}
+    for s, g in out["by_source"].items():
+        pw = [i["preference"] for i in items if i["source"] == s and i["preference"] in ("candidate", "champion", "tie")]
+        g["win_rate"] = (round((pw.count("candidate") + 0.5 * pw.count("tie")) / len(pw), 4) if pw else None)
 
     both = [abs(i["judge_quality"] - rating_norm(i["rating"])) for i in items
             if i["judge_quality"] is not None and rating_norm(i["rating"]) is not None]

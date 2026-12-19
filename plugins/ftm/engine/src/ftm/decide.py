@@ -187,13 +187,21 @@ def _loss_signals(curve: Any) -> dict[str, Any]:
     pts = [(float(s), float(l)) for s, l in (curve or []) if isinstance(l, (int, float))] if isinstance(curve, list) else []
     if len(pts) < 4:
         return {"underfit": False, "unstable": False}
+    # Per-step losses of one 16-row batch are noisy (+-30% step to step), so compare window MEANS:
+    # the last quarter against the quarter before it. Single points made a flat curve whose last
+    # step happened to dip read as "still falling 35%".
     losses = [l for _, l in pts]
     q = max(1, len(losses) // 4)
-    at_75, tail = losses[-q - 1], losses[-1]
-    drop = (at_75 - tail) / at_75 if at_75 > 0 else 0.0
-    best_before_tail = min(losses[:-q]) if losses[:-q] else min(losses)
-    unstable = tail > losses[0] or (best_before_tail > 0 and min(losses[-q:]) > 1.25 * best_before_tail)
-    return {"underfit": drop >= defaults.SUGGEST_UNDERFIT_DROP, "unstable": unstable, "tail_drop": round(drop, 3)}
+    tail, prev = losses[-q:], losses[-2 * q:-q]
+    tail_mean, prev_mean = sum(tail) / len(tail), sum(prev) / len(prev)
+    drop = (prev_mean - tail_mean) / prev_mean if prev_mean > 0 else 0.0
+    # unstable: ended above the start, or the last quarter sits 25% above the best stretch before it
+    # (a spike that settled on a higher plateau anywhere in the run, not only in the last quarter)
+    head = losses[:-q]
+    best_before = min(sum(head[i:i + q]) / q for i in range(len(head) - q + 1))
+    unstable = tail_mean > losses[0] or (best_before > 0 and tail_mean > 1.25 * best_before)
+    return {"underfit": drop >= defaults.SUGGEST_UNDERFIT_DROP, "unstable": unstable, "tail_drop": round(drop, 3),
+            "tail_mean": round(tail_mean, 5)}
 
 
 _COUNTS_RE = re.compile(r"\((\d+) values vs (\d+) in reference\)")
@@ -353,8 +361,9 @@ def suggest_next_change(metrics: dict[str, Any], champion_metrics: dict[str, Any
                 return r
         epochs = int(cfg.get("epochs") or defaults.EPOCHS)
         lr = float(cfg.get("learning_rate") or defaults.LEARNING_RATE)
-        final_loss = _num(t.get("final_loss"))
         signals = _loss_signals(t.get("loss_curve"))
+        # the last quarter's mean loss when there is a curve; the last step alone is batch noise
+        final_loss = _num(signals.get("tail_mean")) if signals.get("tail_mean") is not None else _num(t.get("final_loss"))
         champ_score = (champion_metrics or {}).get("score")
         if (champ_score is not None and score is not None and score < champ_score - defaults.SCORE_MARGIN
                 and final_loss is not None and final_loss < defaults.SUGGEST_OVERFIT_LOSS and epochs > 1):
@@ -526,6 +535,17 @@ def render_feedback(ctx: dict[str, Any]) -> str:
     L += ["", "| metric | this round | champion |", "|---|---|---|"]
     for k in ("check_pass_rate", "quality", "score", "win_rate", "tokens_per_sec", "judge_user_agreement"):
         L.append(f"| {k} | {_f(m.get(k))} | {_f((cm or {}).get(k)) if cm else 'n/a'} |")
+    pw = m.get("pairwise") or {}
+    if m.get("n_pairwise"):
+        src_wr = ", ".join(f"{s} {_f(v.get('win_rate'))} (n {v.get('n')})"
+                           for s, v in (m.get("by_source") or {}).items() if v.get("win_rate") is not None)
+        p = pw.get("sign_test_p")
+        line = (f"Pairwise vs champion: {pw.get('wins')} won / {pw.get('losses')} lost / {pw.get('ties')} tied; "
+                f"one-sided sign test p = {'n/a' if p is None else f'{p:.3f}'} over "
+                f"{(pw.get('wins') or 0) + (pw.get('losses') or 0)} decisive verdicts (a small p means the wins "
+                f"are unlikely if both models were equal). Win rate by source: {src_wr or 'n/a'}. "
+                "Reporting only: the accept rule above is unchanged.")
+        L += ["", line]
     L.append("")
 
     # Acceptance criteria

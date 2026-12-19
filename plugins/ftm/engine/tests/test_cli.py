@@ -164,6 +164,37 @@ def test_plan_requires_hypothesis_and_validates_changes(home, capsys, monkeypatc
     assert _project(home).state == "round_planned" and _project(home).round == 1
 
 
+def test_data_build_applies_real_repeat_from_plan_and_carried_overrides(home, capsys, monkeypatch, tmp_path):
+    run(capsys, "init", "--spec", str(EXAMPLE_SPEC))
+    run(capsys, "data", "add", str(_write_rows(tmp_path / "real.jsonl", range(30))), "--source", "real")
+    run(capsys, "data", "add", str(_write_rows(tmp_path / "syn.jsonl", range(30, 110))), "--source", "synthetic")
+    run(capsys, "data", "freeze-golden", "--size", "12")
+    pp = Paths(home).project("notes2json")
+    _set(home, state="decided")
+    monkeypatch.setattr("ftm.hardware.detect", lambda home: {"accelerator": "cpu"})
+    monkeypatch.setattr("ftm.defaults.MIN_TRAIN_ROWS", 10)  # the template rows leave a small pool
+    env = run(capsys, "plan", "--hypothesis", "upweighting the real rows fixes their labels", "--change",
+              "real_repeat=3")
+    assert env["status"] == "ok" and env["data"]["changes"] == {"real_repeat": 3}, env
+    env = run(capsys, "data", "build")
+    assert env["status"] == "ok", env
+    m = env["data"]
+    n_real = sum(1 for r in read_jsonl(pp.round_dir(1) / "train.jsonl")
+                 if r["source"] == "real" and "#rep" not in r["id"])
+    assert m["real_repeat"] == 3 and m["counts_by_source"]["real"] == 3 * n_real
+    assert m["rows"] == m["unique_rows"] + 2 * n_real
+    # a champion's carried override applies when the round's plan does not set it
+    _set(home, state="decided", overrides={"real_repeat": 2})
+    run(capsys, "plan", "--hypothesis", "a second round on top of the upweighted champion")
+    env = run(capsys, "data", "build")
+    assert env["data"]["real_repeat"] == 2, env
+    # the minimum counts distinct examples: copies that lift `rows` over it do not pass the gate
+    monkeypatch.setattr("ftm.defaults.MIN_TRAIN_ROWS", env["data"]["unique_rows"] + 1)
+    _set(home, state="round_planned")
+    env = run(capsys, "data", "build")
+    assert env["status"] == "needs_action" and env["data"]["rows"] >= env["data"]["unique_rows"] + 1, env
+
+
 def test_parse_changes_casts():
     assert cli._parse_changes(["a=1", "b=0.5", "c=true", "d=x"]) == {"a": 1, "b": 0.5, "c": True, "d": "x"}
     with pytest.raises(Exception):

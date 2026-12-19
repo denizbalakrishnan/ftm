@@ -34,6 +34,9 @@ class TrainConfig:
     gradient_checkpointing: bool
     optim: str
     device: str  # cuda | mps | cpu
+    # each real or feedback (user-provided) row appears this many times in train.jsonl; applied by
+    # `ftm data build` after golden/dedupe filtering, so it upweights the user's own labels
+    real_repeat: int = 1
     reasons: list[str] = field(default_factory=list)  # human-readable trail of each decision
 
     def to_dict(self) -> dict[str, Any]:
@@ -54,6 +57,7 @@ OVERRIDE_KEYS: dict[str, tuple[str, str]] = {
     "warmup_ratio": (_FLOAT, "number 0..0.5"),
     "max_steps": (_INT, "-1 or a positive integer"),
     "seed": (_INT, "integer >= 0"),
+    "real_repeat": (_INT, "integer 1..5 (copies of each real row in the training set)"),
     "gradient_checkpointing": (_BOOL, "true or false"),
     "optim": (_STR, "adamw_torch | adamw_torch_fused | paged_adamw_8bit | adamw_8bit | adafactor"),
     "precision": (_STR, "fp16 | bf16 | fp32 (must be supported by the device)"),
@@ -65,7 +69,7 @@ _RANGES: dict[str, tuple[float, float]] = {
     "seq_len": (128, defaults.MAX_SEQ_LEN), "batch_size": (1, 64), "grad_accum": (1, 256),
     "lora_r": (1, 256), "lora_alpha": (1, 512), "lora_dropout": (0.0, 0.5),
     "learning_rate": (1e-12, 0.01), "epochs": (1, 20), "warmup_ratio": (0.0, 0.5),
-    "seed": (0, 2**31 - 1),
+    "seed": (0, 2**31 - 1), "real_repeat": (1, 5),
 }
 
 

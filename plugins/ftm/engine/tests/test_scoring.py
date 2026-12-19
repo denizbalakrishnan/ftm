@@ -15,6 +15,7 @@ from ftm.scoring import (
     min_tokens_per_sec,
     check_noise,
     rubric_axes,
+    sign_test_p,
 )
 from ftm.util import FtmError, write_json, write_jsonl
 
@@ -68,6 +69,9 @@ def test_aggregate_win_rate_agreement_by_source_and_rubric():
     agg = aggregate(items, js, AXES)
     # g000 win, g001 loss, g002 user-loss (rating 1), g003 win -> 2/4
     assert agg["win_rate"] == 0.5 and agg["n_pairwise"] == 4
+    # reporting: 2 wins / 2 losses / 0 ties; P(>=2 of 4 | equal) = 11/16; real 2 of 3 won, synthetic lost
+    assert agg["pairwise"] == {"wins": 2, "losses": 2, "ties": 0, "sign_test_p": 0.6875}
+    assert agg["by_source"]["real"]["win_rate"] == 0.6667 and agg["by_source"]["synthetic"]["win_rate"] == 0.0
     # agreement: g000 judge 1.0 vs user 1.0 -> 0; g002 judge 0.5 vs user 0 -> 0.5 => 1 - 0.25
     assert agg["judge_user_agreement"] == 0.75
     assert agg["check_pass_rate"] == 0.75
@@ -83,6 +87,13 @@ def test_round0_has_no_win_rate():
     js = {"g000": judgment(0, 4, 4)}
     agg = aggregate(item_scores(outs, js, {"g000": {"rating": 5}}, AXES), js, AXES)
     assert agg["win_rate"] is None and agg["n_pairwise"] == 0
+    assert agg["pairwise"]["sign_test_p"] is None and agg["by_source"]["real"]["win_rate"] is None
+
+
+def test_sign_test_p():
+    assert sign_test_p(0, 0) is None
+    assert sign_test_p(12, 5) == 0.0717  # the demo champion's own acceptance: not clearly better
+    assert sign_test_p(9, 9) == 0.5927 and sign_test_p(5, 0) == 0.0312 and sign_test_p(0, 3) == 1.0
 
 
 def test_metric_value_and_criteria_status():
